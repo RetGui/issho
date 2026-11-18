@@ -59,8 +59,10 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
     ExpandCollapseState_PartiallyExpanded, SupportedTextSelection_Multiple,
-    SupportedTextSelection_None, TextUnit_Document, TextUnit_Format, TextUnit_Line, TextUnit_Page,
-    TextUnit_Paragraph, TextUnit_Word, UIA_E_NOTSUPPORTED, UIA_SelectionItemIsSelectedPropertyId,
+    StructureChangeType_ChildrenInvalidated, SupportedTextSelection_None, TextUnit_Document,
+    TextUnit_Format, TextUnit_Line, TextUnit_Page, TextUnit_Paragraph, TextUnit_Word,
+    UIA_E_NOTSUPPORTED, UIA_SelectionItemIsSelectedPropertyId, UiaClientsAreListening,
+    UiaRaiseStructureChangedEvent,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_GETOBJECT, WM_NCDESTROY};
@@ -485,7 +487,10 @@ where
 
 impl<T: AccessWindow, U: AccessNodeContext> WindowsProvider<T, U> {
     fn access_tree(&self) -> windows_core::Result<AccessTree<T, U>> {
-        self.access_tree.upgrade().ok_or_else(element_not_available)
+        self.access_tree
+            .upgrade()
+            .filter(|tree| !tree.is_hidden(self.node))
+            .ok_or_else(element_not_available)
     }
 
     fn dispatch_selection_action(&self, event: AccessEvent) -> windows_core::Result<()> {
@@ -567,7 +572,39 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for WindowsPlat
         result
     }
 
+    fn children_changed(&self, node: AccessKey, access_tree: &AccessTree<T, U>) -> Result<(), ()> {
+        if !unsafe { UiaClientsAreListening() }.as_bool() || access_tree.is_hidden(node) {
+            return Ok(());
+        }
+        if access_tree
+            .get_node_root(node)
+            .and_then(|root| access_tree.get_root_window(root))
+            .is_none()
+        {
+            return Ok(());
+        }
+        let provider: IRawElementProviderSimple = WindowsProvider {
+            platform: self.state.clone(),
+            access_tree: access_tree.downgrade(),
+            node,
+            text_range: None,
+        }
+        .into();
+        unsafe {
+            UiaRaiseStructureChangedEvent(
+                &provider,
+                StructureChangeType_ChildrenInvalidated,
+                ptr::null_mut(),
+                0,
+            )
+        }
+        .map_err(|_| ())
+    }
+
     fn focus_changed(&self, node: AccessKey, access_tree: &AccessTree<T, U>) -> Result<(), ()> {
+        if access_tree.is_hidden(node) {
+            return Ok(());
+        }
         let provider: IRawElementProviderSimple = WindowsProvider {
             platform: self.state.clone(),
             access_tree: access_tree.downgrade(),
@@ -866,7 +903,16 @@ where
             _ => unreachable!(),
         };
 
-        let Some(node) = node else {
+        let Some(node) = core::iter::successors(node, |node| match direction {
+            NavigateDirection_FirstChild | NavigateDirection_NextSibling => {
+                access_tree.get_next_sibling(*node)
+            }
+            NavigateDirection_LastChild | NavigateDirection_PreviousSibling => {
+                access_tree.get_previous_sibling(*node)
+            }
+            _ => None,
+        })
+        .find(|node| !access_tree.is_hidden(*node)) else {
             return Err(windows_core::Error::empty());
         };
 
@@ -1051,7 +1097,10 @@ where
                 UIA_E_ELEMENTNOTAVAILABLE as i32,
             )));
         };
-        let Some(focus) = access_tree.get_focus(root) else {
+        let Some(focus) = access_tree
+            .get_focus(root)
+            .filter(|focus| !access_tree.is_hidden(*focus))
+        else {
             return Err(windows_core::Error::empty());
         };
 
