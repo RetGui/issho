@@ -222,6 +222,11 @@ impl<T: AccessNodeContext> AccessNode<T> {
         self.heading_level = level.clamp(1, 6);
     }
 
+    pub(crate) fn is_select_only_combo_box(&self) -> bool {
+        self.role == Role::ComboBox
+            && matches!(self.selection_data, Some(SelectionData::SelectionGroup(_)))
+    }
+
     pub(crate) fn is_option(&self) -> bool {
         self.role == Role::Option
             || (self.role == Role::ListItem

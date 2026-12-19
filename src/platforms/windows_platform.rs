@@ -40,7 +40,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_Invoke_InvokedEventId,
     UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_ListControlTypeId,
+    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_ListControlTypeId,
     UIA_ListItemControlTypeId, UIA_LiveRegionChangedEventId, UIA_LiveSettingPropertyId,
     UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
@@ -117,10 +117,12 @@ fn bool_variant(value: bool) -> VARIANT {
     value.into()
 }
 
-// https://www.w3.org/TR/core-aam-1.2/#aria-valuetext
-// A range can expose a human-readable Value alongside its numeric RangeValue.
-fn range_text<U: AccessNodeContext>(node: &crate::AccessNode<U>) -> Option<&str> {
-    node.range_value()?;
+fn read_only_value<U: AccessNodeContext>(node: &crate::AccessNode<U>) -> Option<&str> {
+    if node.is_select_only_combo_box() {
+        return Some(node.value());
+    }
+    // https://www.w3.org/TR/core-aam-1.2/#aria-valuetext
+    // A range can expose a human-readable Value alongside its numeric RangeValue.
     node.value_text()
 }
 
@@ -609,10 +611,10 @@ impl<T: AccessWindow, U: AccessNodeContext> WindowsProvider<T, U> {
             .ok_or_else(pattern_not_supported)
     }
 
-    fn with_range_text<R>(&self, read: impl FnOnce(&str) -> R) -> windows_core::Result<R> {
+    fn with_read_only_value<R>(&self, read: impl FnOnce(&str) -> R) -> windows_core::Result<R> {
         let tree = self.access_tree()?;
         let node = tree.get_node(self.node).ok_or_else(element_not_available)?;
-        range_text(&node)
+        read_only_value(&node)
             .map(read)
             .ok_or_else(pattern_not_supported)
     }
@@ -857,7 +859,7 @@ where
         if pattern_id == UIA_RangeValuePatternId && node.range_value().is_some() {
             return self.to_interface::<IRangeValueProvider>().cast();
         }
-        if pattern_id == UIA_ValuePatternId && range_text(&node).is_some() {
+        if pattern_id == UIA_ValuePatternId && read_only_value(&node).is_some() {
             return self.to_interface::<IValueProvider>().cast();
         }
 
@@ -956,14 +958,12 @@ where
             return Ok(string_variant(node.description()));
         }
         if property_id == UIA_ValueValuePropertyId {
-            return Ok(string_variant(
-                range_text(&node).unwrap_or_else(|| node.value()),
-            ));
+            return Ok(string_variant(node.value()));
         }
         if property_id == UIA_IsValuePatternAvailablePropertyId {
-            return Ok(bool_variant(range_text(&node).is_some()));
+            return Ok(bool_variant(read_only_value(&node).is_some()));
         }
-        if property_id == UIA_ValueIsReadOnlyPropertyId && range_text(&node).is_some() {
+        if property_id == UIA_ValueIsReadOnlyPropertyId && read_only_value(&node).is_some() {
             return Ok(bool_variant(true));
         }
         if property_id == UIA_IsRangeValuePatternAvailablePropertyId {
@@ -1095,6 +1095,15 @@ where
         if property_id == UIA_IsKeyboardFocusablePropertyId {
             return Ok(bool_variant(node.is_keyboard_focusable()));
         }
+        if property_id == UIA_IsOffscreenPropertyId && role == Role::Option {
+            let bounds = node.bounding_rect();
+            let collapsed = access_tree
+                .get_parent(self.node)
+                .is_some_and(|parent| access_tree.has_presentational_children(parent));
+            return Ok(bool_variant(
+                collapsed || bounds.width <= 0.0 || bounds.height <= 0.0,
+            ));
+        }
         if property_id == UIA_HasKeyboardFocusPropertyId {
             let root = access_tree
                 .get_node_root(self.node)
@@ -1132,24 +1141,23 @@ where
     }
 }
 
-// The formatted string is for reading. Writes use RangeValue in the widget's
-// native units, so there is no need to parse a translated time or unit.
+// Writes use the RangeValue or SelectionItem pattern.
 #[allow(non_snake_case)]
 impl<T: AccessWindow, U: AccessNodeContext> IValueProvider_Impl for WindowsProvider_Impl<T, U> {
     fn SetValue(&self, _value: &windows_core::PCWSTR) -> windows_core::Result<()> {
         self.enabled_action_target()?;
-        self.with_range_text(|_| ())?;
+        self.with_read_only_value(|_| ())?;
         Err(windows_core::Error::from_hresult(windows_core::HRESULT(
             UIA_E_INVALIDOPERATION as i32,
         )))
     }
 
     fn Value(&self) -> windows_core::Result<BSTR> {
-        self.with_range_text(|text| BSTR::from(text))
+        self.with_read_only_value(|text| BSTR::from(text))
     }
 
     fn IsReadOnly(&self) -> windows_core::Result<BOOL> {
-        self.with_range_text(|_| TRUE)
+        self.with_read_only_value(|_| TRUE)
     }
 }
 
@@ -1264,6 +1272,13 @@ where
         navigate only to other elements within that fragment.
          */
         let access_tree = self.access_tree()?;
+        if matches!(
+            direction,
+            NavigateDirection_FirstChild | NavigateDirection_LastChild
+        ) && access_tree.has_presentational_children(self.node)
+        {
+            return Err(windows_core::Error::empty());
+        }
         let node = match direction {
             NavigateDirection_FirstChild => access_tree.get_first_child(self.node),
             NavigateDirection_LastChild => access_tree.get_last_child(self.node),

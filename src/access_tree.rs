@@ -485,6 +485,12 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
                 AccessPropertyValue::Expanded(new),
                 self,
             );
+            if self
+                .get_node(node)
+                .is_some_and(|node| node.is_select_only_combo_box())
+            {
+                self.notify_children_changed(node);
+            }
         }
     }
 
@@ -634,10 +640,12 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
     /// `None` if `root` does not belong to this tree or the point lies outside
     /// its bounds.
     pub fn element_from_point(&self, root: AccessKey, x: f64, y: f64) -> Option<AccessKey> {
-        if self.is_hidden(root) {
+        let tree = self.internal.borrow();
+        if tree.is_hidden(root) || !tree.nodes.get(root)?.bounding_rect().contains(x, y) {
             return None;
         }
-        self.internal.borrow().element_from_point(root, x, y)
+        tree.popup_from_point(root, x, y)
+            .or_else(|| tree.element_from_point(root, x, y))
     }
 
     /// Installs the accessibility platform used by this tree.
@@ -954,10 +962,37 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeInternal<T, U> {
         siblings.get(sibling_index).copied()
     }
 
+    // A popup can extend outside the bounds of the control that owns it.
+    fn popup_from_point(&self, root: AccessKey, x: f64, y: f64) -> Option<AccessKey> {
+        let focus = self.get_focus(root)?;
+        let active = self.nodes.get(focus)?;
+        let combo = if active.is_option() {
+            self.nodes.get(active.parent?)?
+        } else {
+            active
+        };
+        if !combo.is_select_only_combo_box()
+            || combo.expanded() != ExpandCollapseState::Expanded
+            || self.is_hidden(focus)
+        {
+            return None;
+        }
+        combo
+            .children
+            .iter()
+            .rev()
+            .find_map(|&key| self.element_from_point(key, x, y))
+    }
+
     fn element_from_point(&self, node: AccessKey, x: f64, y: f64) -> Option<AccessKey> {
         let node_data = self.nodes.get(node)?;
         if node_data.hidden() || !node_data.bounding_rect().contains(x, y) {
             return None;
+        }
+        if node_data.is_select_only_combo_box()
+            && node_data.expanded() == ExpandCollapseState::Collapsed
+        {
+            return Some(node);
         }
 
         for child in node_data.children.iter().rev() {

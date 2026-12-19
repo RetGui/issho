@@ -24,9 +24,10 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
 
     pub fn has_presentational_children(&self, key: AccessKey) -> bool {
         let tree = self.internal.borrow();
-        tree.nodes
-            .get(key)
-            .is_some_and(|node| tree.has_presentational_children(node))
+        tree.nodes.get(key).is_some_and(|node| {
+            (node.is_select_only_combo_box() && node.expanded() == ExpandCollapseState::Collapsed)
+                || tree.has_presentational_children(node)
+        })
     }
 }
 
