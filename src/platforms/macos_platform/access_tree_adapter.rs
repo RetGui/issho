@@ -4,7 +4,7 @@ use alloc::{
     vec::Vec,
 };
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use hashbrown::HashMap;
 
@@ -18,10 +18,12 @@ use objc2_foundation::{NSPoint, NSRect};
 use super::{
     element::Element,
     geometry::{tree_point, view_rect},
-    model::{ElementId, ElementKind, NodeState, is_leaf_control},
+    model::{ElementId, ElementKind, NodeState},
 };
 
+use crate::ExpandCollapseState::ExpandCollapseState;
 use crate::access_tree::WeakAccessTree;
+use crate::platforms::calendar::{CalendarGrid, calendar_for};
 use crate::{
     AccessEvent, AccessKey, AccessNodeContext, AccessRect, AccessTree, AccessWindow, Role,
     ScrollData, SelectionData,
@@ -34,7 +36,9 @@ pub(super) trait AccessTreeAdapter {
     fn filtered_parent(&self, key: AccessKey) -> Option<AccessKey>;
     fn filtered_children(&self, key: AccessKey) -> Vec<AccessKey>;
     fn filtered_roots(&self) -> Vec<AccessKey>;
+    fn calendar_grid(&self, key: AccessKey) -> Option<CalendarGrid>;
     fn name(&self, key: AccessKey) -> Option<String>;
+    fn description(&self, key: AccessKey) -> Option<String>;
     fn value(&self, key: AccessKey) -> Option<String>;
     fn focus(&self) -> Option<AccessKey>;
     fn set_focus(&self, key: AccessKey);
@@ -58,6 +62,7 @@ pub(super) struct MacAccessTreeAdapter<T: AccessWindow, U: AccessNodeContext> {
     root: AccessKey,
     own: Weak<Self>,
     elements: RefCell<ElementCache>,
+    focus_request: Cell<Option<AccessKey>>,
 }
 
 impl<T: AccessWindow, U: AccessNodeContext> MacAccessTreeAdapter<T, U> {
@@ -76,7 +81,17 @@ impl<T: AccessWindow, U: AccessNodeContext> MacAccessTreeAdapter<T, U> {
             root,
             own: own.clone(),
             elements: RefCell::new(HashMap::new()),
+            focus_request: Cell::new(None),
         })
+    }
+
+    fn is_leaf_control(tree: &AccessTree<T, U>, key: AccessKey) -> bool {
+        // AppKit also treats static text and links as leaf controls.
+        tree.has_presentational_children(key)
+            || tree.get_node(key).is_some_and(|node| {
+                matches!(node.role(), Role::Label | Role::Link)
+                    && matches!(node.scroll_data(), ScrollData::None)
+            })
     }
 
     fn tree(&self, key: AccessKey) -> Option<AccessTree<T, U>> {
@@ -88,11 +103,10 @@ impl<T: AccessWindow, U: AccessNodeContext> MacAccessTreeAdapter<T, U> {
         }
         let mut parent = tree.get_parent(key);
         while let Some(key) = parent {
-            let node = tree.get_node(key)?;
-            if is_leaf_control(node.role(), *node.scroll_data()) {
+            if Self::is_leaf_control(&tree, key) {
                 return None;
             }
-            parent = node.parent;
+            parent = tree.get_parent(key);
         }
         Some(tree)
     }
@@ -101,10 +115,7 @@ impl<T: AccessWindow, U: AccessNodeContext> MacAccessTreeAdapter<T, U> {
         let Some(tree) = self.tree(key) else {
             return Vec::new();
         };
-        if tree
-            .get_node(key)
-            .is_some_and(|node| is_leaf_control(node.role(), *node.scroll_data()))
-        {
+        if Self::is_leaf_control(&tree, key) {
             return Vec::new();
         }
         tree.get_node(key)
@@ -138,8 +149,8 @@ impl<T: AccessWindow, U: AccessNodeContext> MacAccessTreeAdapter<T, U> {
             if self.is_included(key) {
                 pending.push((key, true));
             }
-            let node = tree.get_node(key)?;
-            if !is_leaf_control(node.role(), *node.scroll_data()) {
+            if !Self::is_leaf_control(&tree, key) {
+                let node = tree.get_node(key)?;
                 pending.extend(node.children.iter().copied().map(|key| (key, false)));
             }
         }
@@ -278,8 +289,19 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeAdapter for MacAccessTreeA
         Some(NodeState {
             id: node.id(),
             role: node.role(),
+            heading_level: node.heading_level(),
+            expanded: match node.expanded() {
+                ExpandCollapseState::LeafNode => None,
+                ExpandCollapseState::Collapsed => Some(false),
+                ExpandCollapseState::Expanded | ExpandCollapseState::PartiallyExpanded => {
+                    Some(true)
+                }
+            },
             checked: node.checked(),
+            range_value: node.range_value(),
+            has_value_text: node.value_text().is_some(),
             enabled: node.enabled(),
+            keyboard_focusable: node.is_keyboard_focusable(),
             selected: match node.selection_data() {
                 Some(SelectionData::SelectionGroupItem(item)) => Some(item.is_selected),
                 _ => None,
@@ -327,7 +349,7 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeAdapter for MacAccessTreeA
         let Some(node) = tree.get_node(key) else {
             return Vec::new();
         };
-        if is_leaf_control(node.role(), *node.scroll_data()) {
+        if Self::is_leaf_control(&tree, key) {
             return Vec::new();
         }
         let mut pending: Vec<_> = node.children.iter().copied().rev().collect();
@@ -354,18 +376,20 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeAdapter for MacAccessTreeA
         }
     }
 
+    fn calendar_grid(&self, key: AccessKey) -> Option<CalendarGrid> {
+        let tree = self.tree(key)?;
+        CalendarGrid::read(&tree, calendar_for(&tree, key)?)
+    }
+
     fn name(&self, key: AccessKey) -> Option<String> {
+        self.tree(key)?.accessible_name(key)
+    }
+
+    fn description(&self, key: AccessKey) -> Option<String> {
         let tree = self.tree(key)?;
         let node = tree.get_node(key)?;
-        if matches!(
-            node.role(),
-            Role::GenericContainer | Role::Group | Role::Window
-        ) || matches!(node.scroll_data(), ScrollData::ScrollContainer(_))
-        {
-            return Some(String::from(node.name()));
-        }
-        drop(node);
-        tree.accessible_name(key)
+        let description = node.description();
+        (!description.trim().is_empty()).then(|| String::from(description))
     }
 
     fn value(&self, key: AccessKey) -> Option<String> {
@@ -375,15 +399,36 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeAdapter for MacAccessTreeA
     fn focus(&self) -> Option<AccessKey> {
         let tree = self.tree(self.root)?;
         tree.get_focus(self.root)
+            .and_then(|key| tree.navigation_target(key))
             .filter(|key| self.tree(*key).is_some())
     }
 
     fn set_focus(&self, key: AccessKey) {
-        if let Some(tree) = self.tree(key)
-            && tree
-                .get_node(key)
-                .is_some_and(|node| node.enabled() && node.role().is_keyboard_focusable())
-        {
+        let Some(tree) = self.tree(key) else {
+            return;
+        };
+        let target = || {
+            self.state(key)
+                .filter(|node| node.enabled && node.keyboard_focusable && !tree.is_hidden(key))
+        };
+        let Some(node) = target() else {
+            return;
+        };
+        if self.focus_request.get() == Some(key) {
+            return;
+        }
+        let previous = tree.get_focus(self.root);
+        if node.role != Role::Window {
+            // Toolkit focus changes may synchronously reenter AppKit.
+            let outer = self.focus_request.replace(Some(key));
+            let result = tree.dispatch_access_event(key, AccessEvent::Focus);
+            self.focus_request.set(outer);
+            if result.is_err() || target().is_none() {
+                return;
+            }
+        }
+        // Preserve a toolkit's redirection and fall back for clients with no handler.
+        if tree.get_focus(self.root) == previous {
             tree.set_focus(self.root, Some(key));
         }
     }
@@ -448,10 +493,14 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeAdapter for MacAccessTreeA
         if !tree.get_node(key).is_some_and(|node| node.enabled()) {
             return false;
         }
+        // Pressing a day also changes the calendar's selection.
         let selection = matches!(
             event,
             AccessEvent::Select | AccessEvent::AddToSelection | AccessEvent::UnSelect
-        );
+        ) || (matches!(event, AccessEvent::Invoke)
+            && tree
+                .get_node(key)
+                .is_some_and(|node| node.role() == Role::GridCell));
         let group = selection.then(|| self.selection_group(key)).flatten();
         let before = group.map(|group| self.selection(group));
         if tree.dispatch_access_event(key, event).is_err() {

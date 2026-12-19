@@ -19,6 +19,10 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for BlankPlatfo
         Ok(())
     }
 
+    fn wants_name_changes(&self) -> bool {
+        false
+    }
+
     fn property_changed(
         &self,
         _node: AccessKey,

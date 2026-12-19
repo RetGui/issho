@@ -4,7 +4,14 @@
 pub enum AccessProperty {
     Name,
     Value,
+    RangeValue,
+    RangeMinimum,
+    RangeMaximum,
+    RangeSmallChange,
+    RangeLargeChange,
+    RangeReadOnly,
     Checked,
+    Expanded,
 }
 
 /// A platform-neutral accessibility property value.
@@ -12,5 +19,7 @@ pub enum AccessProperty {
 #[non_exhaustive]
 pub enum AccessPropertyValue<'a> {
     Text(&'a str),
+    Number(f64),
     Bool(bool),
+    Expanded(crate::ExpandCollapseState::ExpandCollapseState),
 }

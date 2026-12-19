@@ -4,12 +4,14 @@ use crate::ScrollEvent;
 
 /// Accessibility Events.
 pub enum AccessEvent {
+    Focus,
     /// Select a text range.
     TextSelection(Range<u64>),
     /// Cycles through the toggle states of a control.
     Toggle,
     /// Performs a singular action e.g. a button click.
     Invoke,
+    SetRangeValue(f64),
     /// Deselects any selected items and then selects the current element.
     Select,
     /// Adds the current element to the collection of selected items.

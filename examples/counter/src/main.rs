@@ -159,25 +159,25 @@ impl ApplicationHandler for App {
 
         let mut root = AccessNode::new();
         root.set_role(Role::Window);
-        root.set_name("Counter");
+        root.set_label("Counter");
         let root = self.access_tree.insert_node(root, None);
 
         let mut decrement = AccessNode::new();
         decrement.set_role(Role::Button);
-        decrement.set_name("Decrement");
+        decrement.set_label("Decrement");
         decrement.set_context(CounterElementId::DecrementButton);
         let decrement = self.access_tree.insert_node(decrement, Some(root));
 
         let mut value = AccessNode::new();
         value.set_role(Role::Label);
         value.set_text_supported_text_selection(SupportedTextSelection::Single);
-        value.set_name("0");
+        value.set_label("0");
         value.set_live_setting(LiveSetting::Assertive);
         let value = self.access_tree.insert_node(value, Some(root));
 
         let mut increment = AccessNode::new();
         increment.set_role(Role::Button);
-        increment.set_name("Increment");
+        increment.set_label("Increment");
         increment.set_context(CounterElementId::IncrementButton);
         let increment = self.access_tree.insert_node(increment, Some(root));
         let nodes = CounterNodes {
@@ -403,7 +403,7 @@ fn apply_count_change(
         nodes.increment
     };
     access_tree.set_focus(nodes.root, Some(focused_node));
-    access_tree.set_name(nodes.value, new_count.to_string());
+    access_tree.set_label(nodes.value, new_count.to_string());
 
     update_window_title(window, new_count);
     window.request_redraw();

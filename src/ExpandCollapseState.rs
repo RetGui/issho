@@ -1,5 +1,5 @@
 /// Contains values that specify the state of a UI element that can be expanded and collapsed.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandCollapseState {
     /// No children are visible.
     Collapsed,

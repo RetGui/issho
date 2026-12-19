@@ -71,6 +71,17 @@ impl Action {
         match (self, kind) {
             (Self::Press, ElementKind::Node) => press_event(node),
             (Self::Pick, ElementKind::Node) if node.selected.is_some() => Some(AccessEvent::Select),
+            (Self::Increment | Self::Decrement, ElementKind::Node)
+                if node.range_value.is_some() =>
+            {
+                let range = node.writable_range()?;
+                let next = if self == Self::Increment {
+                    range.value + range.small_change
+                } else {
+                    range.value - range.small_change
+                };
+                node.set_range_event(next.clamp(range.minimum, range.maximum))
+            }
             (Self::ScrollIntoView, ElementKind::Node) => Some(AccessEvent::ScrollIntoView),
             _ => self.scroll_event(node, kind),
         }
@@ -106,13 +117,18 @@ impl Action {
 fn press_event(node: &NodeState) -> Option<AccessEvent> {
     match node.role {
         Role::CheckBox => Some(AccessEvent::Toggle),
-        Role::RadioButton | Role::Tab | Role::ListItem | Role::TreeItem
+        Role::RadioButton | Role::Tab | Role::ListItem | Role::Option | Role::TreeItem
             if node.selected.is_some() =>
         {
             Some(AccessEvent::Select)
         }
         Role::RadioButton => Some(AccessEvent::Select),
-        Role::Button | Role::Link | Role::MenuItem | Role::ComboBox => Some(AccessEvent::Invoke),
+        Role::Button => Some(match node.expanded {
+            Some(true) => AccessEvent::Collapse,
+            Some(false) => AccessEvent::Expand,
+            None => AccessEvent::Invoke,
+        }),
+        Role::Link | Role::MenuItem | Role::ComboBox | Role::GridCell => Some(AccessEvent::Invoke),
         _ => None,
     }
 }

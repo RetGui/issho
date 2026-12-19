@@ -8,12 +8,14 @@ use objc2_app_kit::{
     NSAccessibilityFocusedUIElementChangedNotification, NSAccessibilityLayoutChangedNotification,
     NSAccessibilityPostNotification, NSAccessibilityPostNotificationWithUserInfo,
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel,
+    NSAccessibilityRowCollapsedNotification, NSAccessibilityRowExpandedNotification,
     NSAccessibilityTitleChangedNotification, NSAccessibilityValueChangedNotification,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 use super::AccessPlatform;
 
+use crate::ExpandCollapseState::ExpandCollapseState;
 use crate::{
     AccessKey, AccessNodeContext, AccessProperty, AccessPropertyValue, AccessTree, AccessWindow,
     LiveSetting,
@@ -69,6 +71,7 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for MacOsPlatfo
     }
 
     fn focus_changed(&self, key: AccessKey, tree: &AccessTree<T, U>) -> Result<(), ()> {
+        let key = tree.navigation_target(key).ok_or(())?;
         let element = native_element(tree, key)?;
         // SAFETY: A valid AppKit accessibility element on the main thread.
         unsafe {
@@ -88,6 +91,13 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for MacOsPlatfo
         new_value: AccessPropertyValue<'_>,
         tree: &AccessTree<T, U>,
     ) -> Result<(), ()> {
+        // Both range position and formatted text map to AXValueChanged.
+        // When a description exists, announce only changes to that text.
+        if property == AccessProperty::RangeValue
+            && tree.get_node(key).ok_or(())?.value_text().is_some()
+        {
+            return Ok(());
+        }
         let element = native_element(tree, key)?;
         // SAFETY: Constants are AppKit notification names; element is live.
         unsafe {
@@ -95,9 +105,27 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for MacOsPlatfo
                 &element,
                 match property {
                     AccessProperty::Name => NSAccessibilityTitleChangedNotification,
-                    AccessProperty::Value | AccessProperty::Checked => {
-                        NSAccessibilityValueChangedNotification
-                    }
+                    // https://www.w3.org/TR/core-aam-1.2/#event-aria-expanded
+                    AccessProperty::Expanded => match new_value {
+                        AccessPropertyValue::Expanded(ExpandCollapseState::Collapsed) => {
+                            NSAccessibilityRowCollapsedNotification
+                        }
+                        AccessPropertyValue::Expanded(ExpandCollapseState::LeafNode) => {
+                            NSAccessibilityLayoutChangedNotification
+                        }
+                        _ => NSAccessibilityRowExpandedNotification,
+                    },
+                    // https://www.w3.org/TR/core-aam-1.2/#event-aria-valuenow
+                    AccessProperty::Value
+                    | AccessProperty::Checked
+                    | AccessProperty::RangeValue => NSAccessibilityValueChangedNotification,
+                    // AppKit queries the range and supported actions on demand.
+                    // Changing several limits must not repeat the value announcement.
+                    AccessProperty::RangeMinimum
+                    | AccessProperty::RangeMaximum
+                    | AccessProperty::RangeSmallChange
+                    | AccessProperty::RangeLargeChange
+                    | AccessProperty::RangeReadOnly => return Ok(()),
                 },
             );
         }

@@ -12,12 +12,17 @@ use hashbrown::HashMap;
 use slotmap::{DefaultKey, SlotMap};
 use smol_str::SmolStr;
 
+use crate::ExpandCollapseState::ExpandCollapseState;
 use crate::access_node::AccessNode;
 use crate::access_window::AccessNodeContext;
 use crate::platforms::{AccessPlatform, BlankPlatform};
 use crate::{
     AccessEvent, AccessKey, AccessProperty, AccessPropertyValue, AccessWindow, IsshoError,
+    RangeValue,
 };
+
+mod name;
+mod presentation;
 
 /// Handles accessibility events.
 pub trait AccessEventHandler<T: AccessWindow, U: AccessNodeContext>:
@@ -65,10 +70,12 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
     ///
     /// Panics if `parent` is `Some` but is not a node in this tree.
     pub fn insert_node(&self, node: AccessNode<U>, parent: Option<AccessKey>) -> AccessKey {
+        let before = self.names_before(parent);
         let key = self.internal.borrow_mut().insert_node(node, parent);
         if let Some(parent) = parent {
             self.notify_children_changed(parent);
         }
+        self.notify_names_changed(before);
         key
     }
 
@@ -99,7 +106,10 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
     ///
     /// Panics if `node` is not in this tree.
     pub fn update_node(&self, node: AccessKey, mut replacement: AccessNode<U>) {
-        let (old_name, old_value, old_checked, name_changed, value_changed, checked_changed) = {
+        let before = self.names_before([node]);
+        let expanded = replacement.expanded();
+        let range = replacement.range_value();
+        let (old_value, old_range, old_checked, checked_changed, old_expanded) = {
             let mut internal = self.internal.borrow_mut();
             let current = internal.nodes.get_mut(node).expect("node not found");
 
@@ -107,21 +117,24 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
             replacement.children = core::mem::take(&mut current.children);
             replacement.id = current.id;
 
-            let name_changed = current.name() != replacement.name();
-            let value_changed = current.value() != replacement.value();
+            let old_range = current.range_value();
+            // Only explicit value text needs a second event for a numeric change.
+            let value_changed = current.value() != replacement.value()
+                && (current.value_text().is_some()
+                    || replacement.value_text().is_some()
+                    || !matches!((old_range, range), (Some(a), Some(b)) if a.value != b.value));
             let checked_changed = current.checked() != replacement.checked();
-            let old_name = name_changed.then(|| String::from(current.name()));
             let old_value = value_changed.then(|| String::from(current.value()));
             let old_checked = current.checked();
+            let old_expanded = current.expanded();
             *current = replacement;
 
             (
-                old_name,
                 old_value,
+                old_range,
                 old_checked,
-                name_changed,
-                value_changed,
                 checked_changed,
+                old_expanded,
             )
         };
 
@@ -136,28 +149,17 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
                 self,
             );
         }
-        if name_changed {
-            let current_name = String::from(self.get_node(node).expect("node not found").name());
-            let _ = platform.property_changed(
-                node,
-                AccessProperty::Name,
-                AccessPropertyValue::Text(
-                    old_name.as_deref().expect("changed name has an old value"),
-                ),
-                AccessPropertyValue::Text(&current_name),
-                self,
-            );
+        self.notify_expanded_changed(node, old_expanded, expanded);
+        if let (Some(old), Some(new)) = (old_range, range) {
+            self.notify_range_changed(node, old, new);
         }
-        if value_changed {
+        self.notify_names_changed(before);
+        if let Some(old_value) = old_value {
             let current_value = String::from(self.get_node(node).expect("node not found").value());
             let _ = platform.property_changed(
                 node,
                 AccessProperty::Value,
-                AccessPropertyValue::Text(
-                    old_value
-                        .as_deref()
-                        .expect("changed value has an old value"),
-                ),
+                AccessPropertyValue::Text(&old_value),
                 AccessPropertyValue::Text(&current_value),
                 self,
             );
@@ -179,11 +181,15 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
             .filter_map(|child| self.get_parent(*child))
             .filter(|old_parent| *old_parent != parent)
             .collect();
+        let before = self.names_before(core::iter::once(parent).chain(old_parents.iter().copied()));
         self.internal.borrow_mut().set_children(parent, children);
         for old_parent in old_parents {
-            self.notify_children_changed(old_parent);
+            if self.contains_node(old_parent) {
+                self.notify_children_changed(old_parent);
+            }
         }
         self.notify_children_changed(parent);
+        self.notify_names_changed(before);
     }
 
     /// Removes a node and all of its descendants.
@@ -191,10 +197,12 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
     /// Does nothing if `node` is not in this tree.
     pub fn remove_node(&self, node: AccessKey) {
         let parent = self.get_parent(node);
+        let before = self.names_before([node]);
         self.internal.borrow_mut().remove_node(node);
         if let Some(parent) = parent {
             self.notify_children_changed(parent);
         }
+        self.notify_names_changed(before);
     }
 
     /// Detaches a node from its parent while preserving its descendants.
@@ -206,10 +214,12 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
     /// Panics if `node` is not in this tree.
     pub fn detach_node(&self, node: AccessKey) {
         let parent = self.get_parent(node);
+        let before = self.names_before([node]);
         self.internal.borrow_mut().detach_node(node);
         if let Some(parent) = parent {
             self.notify_children_changed(parent);
         }
+        self.notify_names_changed(before);
     }
 
     /// Moves `child` to the end of `parent`'s children.
@@ -223,11 +233,13 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
     /// same node, or if moving the child would create a cycle.
     pub fn append_child(&self, parent: AccessKey, child: AccessKey) {
         let old_parent = self.get_parent(child);
+        let before = self.names_before([parent, child]);
         self.internal.borrow_mut().append_child(parent, child);
         if let Some(old_parent) = old_parent.filter(|old_parent| *old_parent != parent) {
             self.notify_children_changed(old_parent);
         }
         self.notify_children_changed(parent);
+        self.notify_names_changed(before);
     }
 
     fn notify_children_changed(&self, node: AccessKey) {
@@ -254,75 +266,59 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
         .ok()
     }
 
-    /// Returns the accessible name for `node`.
-    ///
-    /// If the node has no name of its own, its descendants are searched in tree
-    /// order for the first non-empty name. Returns an empty string if no name is
-    /// found, or `None` if `node` does not belong to this tree.
-    pub fn accessible_name(&self, node: AccessKey) -> Option<String> {
-        if self.is_hidden(node) {
-            return self.get_node(node).map(|_| String::new());
-        }
-        self.internal.borrow().accessible_name(node)
-    }
-
     pub fn is_hidden(&self, node: AccessKey) -> bool {
-        let internal = self.internal.borrow();
-        let mut current = Some(node);
-        while let Some(key) = current {
-            let Some(node) = internal.nodes.get(key) else {
-                return true;
-            };
-            if node.hidden() {
-                return true;
-            }
-            current = node.parent;
-        }
-        false
+        self.internal.borrow().is_hidden(node)
     }
 
     pub fn set_hidden(&self, key: AccessKey, hidden: bool) {
+        if self.get_node(key).expect("node not found").hidden() == hidden {
+            return;
+        }
+        let before = self.names_before([key]);
         let parent = {
             let mut node = self.get_node_mut(key).expect("node not found");
-            if node.hidden() == hidden {
-                return;
-            }
             node.set_hidden(hidden);
             node.parent
         };
-        let platform = self.internal.borrow().platform.clone();
-        let _ = platform.children_changed(parent.unwrap_or(key), self);
+        self.notify_children_changed(parent.unwrap_or(key));
+        self.notify_names_changed(before);
     }
 
-    /// Updates a node's name and notifies the native accessibility platform.
+    /// Updates a node's label and notifies the native accessibility platform.
     ///
     /// No notification is sent if the name is unchanged.
     ///
     /// # Panics
     ///
     /// Panics if `node` is not in this tree.
-    pub fn set_name(&self, node: AccessKey, name: impl Into<SmolStr>) {
-        let new_name = name.into();
-        let old_name = {
-            let mut node = self.get_node_mut(node).expect("node not found");
-            if node.name() == new_name {
-                return;
-            }
+    pub fn set_label(&self, node: AccessKey, label: impl Into<SmolStr>) {
+        let new_label = label.into();
+        if self.get_node(node).expect("node not found").label() == new_label {
+            return;
+        }
+        let before = self.names_before([node]);
+        self.get_node_mut(node).unwrap().set_label(new_label);
+        self.notify_names_changed(before);
+    }
 
-            node.replace_name(new_name.clone())
-        };
-        let platform = {
-            let internal = self.internal.borrow();
-            internal.platform.clone()
-        };
+    pub fn set_text_content(&self, node: AccessKey, text: impl Into<SmolStr>) {
+        let text = text.into();
+        if self.get_node(node).expect("node not found").text_content() == text {
+            return;
+        }
+        let before = self.names_before([node]);
+        self.get_node_mut(node).unwrap().set_text_content(text);
+        self.notify_names_changed(before);
+    }
 
-        let _ = platform.property_changed(
-            node,
-            AccessProperty::Name,
-            AccessPropertyValue::Text(&old_name),
-            AccessPropertyValue::Text(&new_name),
-            self,
-        );
+    pub fn set_tooltip(&self, node: AccessKey, tooltip: impl Into<SmolStr>) {
+        let tooltip = tooltip.into();
+        if self.get_node(node).expect("node not found").tooltip() == tooltip {
+            return;
+        }
+        let before = self.names_before([node]);
+        self.get_node_mut(node).unwrap().set_tooltip(tooltip);
+        self.notify_names_changed(before);
     }
 
     /// Updates a node's value and notifies the native accessibility platform.
@@ -334,14 +330,14 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
     /// Panics if `node` is not in this tree.
     pub fn set_value(&self, node: AccessKey, value: impl Into<String>) {
         let new_value = value.into();
-        let old_value = {
-            let mut node = self.get_node_mut(node).expect("node not found");
-            if node.value() == new_value {
-                return;
-            }
-
-            node.replace_value(new_value.clone())
-        };
+        if self.get_node(node).expect("node not found").value() == new_value {
+            return;
+        }
+        let before = self.names_before([node]);
+        let old_value = self
+            .get_node_mut(node)
+            .unwrap()
+            .replace_value(new_value.clone());
         let platform = {
             let internal = self.internal.borrow();
             internal.platform.clone()
@@ -354,6 +350,82 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
             AccessPropertyValue::Text(&new_value),
             self,
         );
+        self.notify_names_changed(before);
+    }
+
+    pub fn set_range_value(&self, node: AccessKey, range: RangeValue) {
+        self.set_range_value_with_text(node, range, None);
+    }
+
+    pub fn set_range_value_with_text(&self, node: AccessKey, range: RangeValue, text: Option<String>) {
+        let text = text.filter(|s| !s.is_empty());
+        let current = self.get_node(node).expect("node not found");
+        let old = current.range_value();
+        let text_changed = current.value_text() != text.as_deref();
+        if !range.is_valid() || (old == Some(range) && !text_changed) {
+            return;
+        }
+        let old_value = text_changed.then(|| String::from(current.value()));
+        drop(current);
+        let before = self.names_before([node]);
+        self.get_node_mut(node).unwrap().set_range_value_with_text(range, text);
+        if let Some(old_value) = old_value {
+            let new_value = String::from(self.get_node(node).unwrap().value());
+            let platform = self.internal.borrow().platform.clone();
+            let _ = platform.property_changed(
+                node,
+                AccessProperty::Value,
+                AccessPropertyValue::Text(&old_value),
+                AccessPropertyValue::Text(&new_value),
+                self,
+            );
+        }
+        if let Some(old) = old {
+            self.notify_range_changed(node, old, range);
+        }
+        self.notify_names_changed(before);
+    }
+
+    fn notify_range_changed(&self, node: AccessKey, old: RangeValue, new: RangeValue) {
+        use AccessProperty as Property;
+        use AccessPropertyValue::{Bool, Number};
+
+        // Release the tree borrow before notifying a platform that can query it.
+        let platform = self.internal.borrow().platform.clone();
+        for (property, previous, current) in [
+            (Property::RangeMinimum, old.minimum, new.minimum),
+            (Property::RangeMaximum, old.maximum, new.maximum),
+            (
+                Property::RangeSmallChange,
+                old.small_change,
+                new.small_change,
+            ),
+            (
+                Property::RangeLargeChange,
+                old.large_change,
+                new.large_change,
+            ),
+            (Property::RangeValue, old.value, new.value),
+        ] {
+            if previous != current {
+                let _ = platform.property_changed(
+                    node,
+                    property,
+                    Number(previous),
+                    Number(current),
+                    self,
+                );
+            }
+        }
+        if old.read_only != new.read_only {
+            let _ = platform.property_changed(
+                node,
+                Property::RangeReadOnly,
+                Bool(old.read_only),
+                Bool(new.read_only),
+                self,
+            );
+        }
     }
 
     /// Updates a node's checked state and notifies the native platform.
@@ -386,6 +458,34 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
             AccessPropertyValue::Bool(checked),
             self,
         );
+    }
+
+    pub fn set_expanded(&self, node: AccessKey, expanded: ExpandCollapseState) {
+        let (old, new) = {
+            let mut node = self.get_node_mut(node).expect("node not found");
+            let old = node.expanded();
+            node.set_expanded(expanded);
+            (old, node.expanded())
+        };
+        self.notify_expanded_changed(node, old, new);
+    }
+
+    fn notify_expanded_changed(
+        &self,
+        node: AccessKey,
+        old: ExpandCollapseState,
+        new: ExpandCollapseState,
+    ) {
+        if old != new {
+            let platform = self.internal.borrow().platform.clone();
+            let _ = platform.property_changed(
+                node,
+                AccessProperty::Expanded,
+                AccessPropertyValue::Expanded(old),
+                AccessPropertyValue::Expanded(new),
+                self,
+            );
+        }
     }
 
     /// Associates a root node with a window.
@@ -605,6 +705,7 @@ impl<T: AccessWindow, U: AccessNodeContext> WeakAccessTree<T, U> {
 struct AccessTreeInternal<T: AccessWindow, U: AccessNodeContext> {
     roots: HashMap<DefaultKey, Option<T>>,
     nodes: SlotMap<DefaultKey, AccessNode<U>>,
+    labelled_by: HashMap<AccessKey, Box<[AccessKey]>>,
     focused_nodes: HashMap<DefaultKey, DefaultKey>,
     framework_name: String,
     platform: Rc<dyn AccessPlatform<T, U>>,
@@ -628,6 +729,7 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeInternal<T, U> {
         Self {
             roots: HashMap::default(),
             nodes: SlotMap::new(),
+            labelled_by: HashMap::default(),
             focused_nodes: HashMap::default(),
             framework_name: String::new(),
             platform: Rc::new(BlankPlatform::new()),
@@ -653,14 +755,18 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeInternal<T, U> {
             children.iter().all(|child| self.nodes.contains_key(*child)),
             "child not found"
         );
-
-        let old_children = core::mem::take(&mut self.nodes.get_mut(parent).unwrap().children);
-        for old_child in old_children {
-            if !children.contains(&old_child) {
-                self.remove_node(old_child);
-            }
+        let new_children: hashbrown::HashSet<_> = children.iter().copied().collect();
+        assert_eq!(new_children.len(), children.len(), "duplicate child");
+        for child in children {
+            assert!(
+                !self.contains_in_subtree(*child, parent),
+                "reparenting would create a cycle"
+            );
         }
 
+        // Move retained descendants out of omitted wrappers before removing
+        // those wrappers, so references to the surviving text stay valid.
+        let old_children = core::mem::take(&mut self.nodes.get_mut(parent).unwrap().children);
         for child in children {
             let old_parent = self.nodes.get(*child).unwrap().parent;
             if let Some(old_parent) = old_parent
@@ -677,6 +783,12 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeInternal<T, U> {
             self.roots.remove(child);
             self.focused_nodes.remove(child);
             self.nodes.get_mut(*child).unwrap().parent = Some(parent);
+        }
+
+        for old_child in old_children {
+            if !new_children.contains(&old_child) {
+                self.remove_node(old_child);
+            }
         }
 
         self.nodes
@@ -716,11 +828,10 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeInternal<T, U> {
         assert!(self.nodes.contains_key(child), "child not found");
         assert_ne!(parent, child, "node cannot parent itself");
 
-        let mut ancestor = Some(parent);
-        while let Some(current) = ancestor {
-            assert_ne!(current, child, "reparenting would create a cycle");
-            ancestor = self.nodes.get(current).and_then(|node| node.parent);
-        }
+        assert!(
+            !self.contains_in_subtree(child, parent),
+            "reparenting would create a cycle"
+        );
 
         if let Some(old_parent) = self.nodes.get(child).unwrap().parent
             && let Some(old_parent) = self.nodes.get_mut(old_parent)
@@ -746,6 +857,7 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeInternal<T, U> {
         let Some(removed) = self.nodes.remove(node) else {
             return;
         };
+        self.labelled_by.remove(&node);
 
         if let Some(parent) = removed.parent
             && let Some(parent) = self.nodes.get_mut(parent)
@@ -809,24 +921,29 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeInternal<T, U> {
         }
     }
 
-    fn accessible_name(&self, node: AccessKey) -> Option<String> {
-        let node = self.nodes.get(node)?;
-        if node.hidden() {
-            return Some(String::new());
-        }
-        if !node.name().is_empty() {
-            return Some(String::from(node.name()));
-        }
-
-        for child in &node.children {
-            if let Some(name) = self.accessible_name(*child)
-                && !name.is_empty()
-            {
-                return Some(name);
+    fn contains_in_subtree(&self, ancestor: AccessKey, key: AccessKey) -> bool {
+        let mut current = Some(key);
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
             }
+            current = self.nodes.get(id).and_then(|node| node.parent);
         }
+        false
+    }
 
-        Some(String::new())
+    fn is_hidden(&self, node: AccessKey) -> bool {
+        let mut current = Some(node);
+        while let Some(key) = current {
+            let Some(node) = self.nodes.get(key) else {
+                return true;
+            };
+            if node.hidden() {
+                return true;
+            }
+            current = node.parent;
+        }
+        false
     }
 
     fn get_sibling(&self, node: AccessKey, offset: isize) -> Option<AccessKey> {
@@ -954,6 +1071,7 @@ mod tests {
                 AccessProperty::Value => {
                     self.value_event_count.set(self.value_event_count.get() + 1)
                 }
+                _ => {}
             }
             Ok(())
         }
@@ -1005,19 +1123,19 @@ mod tests {
     fn node_semantics_can_be_initialized_and_updated() {
         let tree = AccessTree::<TestWindow, ()>::new();
         let mut node = AccessNode::new();
-        node.set_name("Initial");
+        node.set_label("Initial");
         node.set_role(Role::Button);
         node.set_enabled(false);
         let node = tree.insert_node(node, None);
 
-        assert_eq!(tree.get_node(node).unwrap().name(), "Initial");
+        assert_eq!(tree.get_node(node).unwrap().label(), "Initial");
         assert_eq!(tree.get_node(node).unwrap().role(), Role::Button);
         assert!(!tree.get_node(node).unwrap().enabled());
 
-        tree.get_node_mut(node).unwrap().set_name("Updated");
+        tree.get_node_mut(node).unwrap().set_label("Updated");
         tree.get_node_mut(node).unwrap().set_enabled(true);
 
-        assert_eq!(tree.get_node(node).unwrap().name(), "Updated");
+        assert_eq!(tree.get_node(node).unwrap().label(), "Updated");
         assert!(tree.get_node(node).unwrap().enabled());
     }
 
@@ -1087,14 +1205,15 @@ mod tests {
         let platform = FocusRecordingPlatform::default();
         tree.set_platform(Box::new(platform.clone())).unwrap();
         let mut node = AccessNode::new();
-        node.set_name("0");
+        node.set_role(Role::Label);
+        node.set_label("0");
         node.set_live_setting(LiveSetting::Assertive);
         let node = tree.insert_node(node, None);
 
-        tree.set_name(node, "1");
-        tree.set_name(node, "1");
+        tree.set_label(node, "1");
+        tree.set_label(node, "1");
 
-        assert_eq!(tree.get_node(node).unwrap().name(), "1");
+        assert_eq!(tree.get_node(node).unwrap().label(), "1");
         assert_eq!(
             tree.get_node(node).unwrap().live_setting(),
             LiveSetting::Assertive
@@ -1175,17 +1294,17 @@ mod tests {
     fn update_node_preserves_identity_and_children() {
         let tree = AccessTree::<TestWindow, ()>::new();
         let mut root = AccessNode::new();
-        root.set_name("before");
+        root.set_label("before");
         let root = tree.insert_node(root, None);
         let child = tree.insert_node(AccessNode::new(), Some(root));
         let id = tree.get_node(root).unwrap().id();
 
         let mut replacement = AccessNode::new();
-        replacement.set_name("after");
+        replacement.set_label("after");
         replacement.set_role(Role::Group);
         tree.update_node(root, replacement);
 
-        assert_eq!(tree.get_node(root).unwrap().name(), "after");
+        assert_eq!(tree.get_node(root).unwrap().label(), "after");
         assert_eq!(tree.get_node(root).unwrap().role(), Role::Group);
         assert_eq!(tree.get_node(root).unwrap().id(), id);
         assert_eq!(tree.get_first_child(root), Some(child));
@@ -1210,14 +1329,16 @@ mod tests {
     #[test]
     fn unnamed_parent_derives_name_from_retained_contents() {
         let tree = AccessTree::<TestWindow, ()>::new();
-        let parent = tree.insert_node(AccessNode::new(), None);
+        let mut parent = AccessNode::new();
+        parent.set_role(Role::Button);
+        let parent = tree.insert_node(parent, None);
         let mut child = AccessNode::new();
-        child.set_name("Open");
+        child.set_label("Open");
         let child = tree.insert_node(child, Some(parent));
 
         assert_eq!(tree.accessible_name(parent).as_deref(), Some("Open"));
 
-        tree.set_name(child, "Close");
+        tree.set_label(child, "Close");
 
         assert_eq!(tree.accessible_name(parent).as_deref(), Some("Close"));
     }

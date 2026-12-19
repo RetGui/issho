@@ -23,6 +23,10 @@ pub trait AccessPlatform<T: AccessWindow, U: AccessNodeContext> {
     /// Notify the native accessibility platform that focus moved to a node.
     fn focus_changed(&self, node: AccessKey, access_tree: &AccessTree<T, U>) -> Result<(), ()>;
 
+    fn wants_name_changes(&self) -> bool {
+        true
+    }
+
     /// Notify the native accessibility platform that a retained property changed.
     fn property_changed(
         &self,

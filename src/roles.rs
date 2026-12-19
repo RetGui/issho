@@ -11,6 +11,14 @@ pub enum Role {
     /// A named group of related elements.
     Group,
 
+    Navigation,
+
+    Main,
+
+    Region,
+
+    Status,
+
     /// A control that performs an action when invoked.
     Button,
 
@@ -23,6 +31,8 @@ pub enum Role {
     /// Static text that conveys information.
     Label,
 
+    Heading,
+
     /// A link to another location or resource.
     Link,
 
@@ -32,11 +42,25 @@ pub enum Role {
     /// An editable text field.
     TextInput,
 
+    TextArea,
+
+    Calendar,
+
+    Row,
+
+    ColumnHeader,
+
+    GridCell,
+
     /// A container of selectable items.
     List,
 
     /// An item in a list.
     ListItem,
+
+    ListBox,
+
+    Option,
 
     /// A container of commands or options.
     Menu,
@@ -49,6 +73,8 @@ pub enum Role {
 
     /// One option in a set of mutually exclusive choices.
     RadioButton,
+
+    RadioGroup,
 
     /// A control for scrolling through content.
     ScrollBar,
@@ -76,6 +102,44 @@ pub enum Role {
 }
 
 impl Role {
+    pub const fn name_from_contents(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::CheckBox
+                | Self::ColumnHeader
+                | Self::GridCell
+                | Self::Heading
+                | Self::Link
+                | Self::MenuItem
+                | Self::Option
+                | Self::RadioButton
+                | Self::Row
+                | Self::Tab
+                | Self::TreeItem
+        )
+    }
+
+    pub const fn prohibits_naming(self) -> bool {
+        matches!(self, Self::GenericContainer)
+    }
+
+    pub const fn children_presentational(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::CheckBox
+                | Self::Image
+                | Self::Option
+                | Self::ProgressBar
+                | Self::RadioButton
+                | Self::ScrollBar
+                | Self::Separator
+                | Self::Slider
+                | Self::Tab
+        )
+    }
+
     /// Returns whether an element with this role can receive keyboard focus.
     pub const fn is_keyboard_focusable(self) -> bool {
         matches!(
@@ -84,9 +148,12 @@ impl Role {
                 | Self::Button
                 | Self::CheckBox
                 | Self::ComboBox
+                | Self::GridCell
                 | Self::Link
                 | Self::TextInput
-                | Self::ListItem
+                | Self::TextArea
+                | Self::ListBox
+                | Self::Option
                 | Self::MenuItem
                 | Self::RadioButton
                 | Self::ScrollBar

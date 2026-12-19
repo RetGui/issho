@@ -20,6 +20,7 @@ use super::{
     model::{Axis, ElementId, ElementKind, NodeState},
 };
 
+use crate::platforms::calendar::CalendarGrid;
 use crate::{AccessEvent, AccessKey, Role, ScrollAmount, ScrollData, SupportedTextSelection};
 
 pub(super) struct ElementInstanceVariables {
@@ -47,11 +48,16 @@ define_class!(
             self.role()
         }
 
+        #[unsafe(method_id(accessibilitySubrole))]
+        fn accessibilitySubrole(&self) -> Option<Retained<NSString>> {
+            self.subrole()
+        }
+
         /// Returns a localized, human-intelligible description of the accessibility element’s role, such as radio button.
         #[unsafe(method_id(accessibilityRoleDescription))]
         fn accessibilityRoleDescription(&self) -> Option<Retained<NSString>> {
             self.role()
-                .and_then(|role| NSAccessibilityRoleDescription(&role, None))
+                .and_then(|role| NSAccessibilityRoleDescription(&role, self.subrole().as_deref()))
         }
 
         /// Returns a short description of the accessibility element.
@@ -66,6 +72,14 @@ define_class!(
                 };
                 Some(NSString::from_str(&name))
             })()
+        }
+
+        #[unsafe(method_id(accessibilityHelp))]
+        fn accessibilityHelp(&self) -> Option<Retained<NSString>> {
+            self.tree()
+                .filter(|_| self.kind().is_node())
+                .and_then(|tree| tree.description(self.key()))
+                .map(|description| NSString::from_str(&description))
         }
 
         /// Returns the accessibility element’s identity.
@@ -95,7 +109,12 @@ define_class!(
                     };
                     return Some(NSNumber::new_f64(axis.position(data)? / 100.).into());
                 }
+                if let Some(range) = node.range_value {
+                    return Some(NSNumber::new_f64(range.value).into());
+                }
                 match node.role {
+                    // https://www.w3.org/TR/core-aam-1.2/#aria-level-on-heading
+                    Role::Heading => return Some(NSNumber::new_u8(node.heading_level).into()),
                     Role::CheckBox => return Some(NSNumber::new_bool(node.checked).into()),
                     Role::RadioButton | Role::Tab => {
                         return Some(NSNumber::new_bool(node.selected.unwrap_or(node.checked)).into());
@@ -108,7 +127,9 @@ define_class!(
                         .parse::<f64>()
                         .ok()
                         .map(|value| NSNumber::new_f64(value).into()),
-                    Role::Label => Some(NSString::from_str(&value).into()),
+                    Role::Label | Role::Option | Role::TextInput | Role::TextArea => {
+                        Some(NSString::from_str(&value).into())
+                    }
                     _ if !value.is_empty() => Some(NSString::from_str(&value).into()),
                     _ => None,
                 }
@@ -140,6 +161,25 @@ define_class!(
                 && let Some(tree) = self.tree()
             {
                 tree.set_focus(self.key());
+            }
+        }
+
+        // https://www.w3.org/TR/core-aam-1.2/#aria-expanded-true
+        #[unsafe(method(isAccessibilityExpanded))]
+        fn isAccessibilityExpanded(&self) -> bool {
+            self.kind().is_node() && self.state().and_then(|node| node.expanded) == Some(true)
+        }
+
+        #[unsafe(method(setAccessibilityExpanded:))]
+        fn setAccessibilityExpanded(&self, expanded: bool) {
+            if self.kind().is_node()
+                && self.state().and_then(|node| node.expanded) == Some(!expanded)
+            {
+                self.dispatch(if expanded {
+                    AccessEvent::Expand
+                } else {
+                    AccessEvent::Collapse
+                });
             }
         }
 
@@ -207,22 +247,71 @@ define_class!(
         /// Returns the accessibility element’s currently selected children.
         #[unsafe(method_id(accessibilitySelectedChildren))]
         fn accessibilitySelectedChildren(&self) -> Retained<NSArray<Element>> {
-            (|| -> Retained<NSArray<Element>> {
-                if !self.kind().is_node() {
-                    return NSArray::new();
-                }
-                let selected = self
-                    .tree()
-                    .map(|tree| {
-                        tree.selection(self.key())
-                            .into_iter()
-                            .filter(|key| tree.is_included(*key))
-                            .filter_map(|key| tree.element(key))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                NSArray::from_retained_slice(&selected)
+            self.selected_children()
+        }
+
+        // https://www.w3.org/TR/core-aam-1.2/#role-map-grid
+        // The weekday header is separate from the indexed rows of dates.
+        #[unsafe(method_id(accessibilityRows))]
+        fn accessibilityRows(&self) -> Retained<NSArray<Element>> {
+            if let (Some(tree), Some(grid)) = (self.tree(), self.calendar_grid()) {
+                let rows = grid.rows.iter().filter_map(|row| tree.parent(*row.first()?));
+                element_array(&*tree, rows)
+            } else {
+                NSArray::new()
+            }
+        }
+
+        #[unsafe(method(accessibilityRowCount))]
+        fn accessibilityRowCount(&self) -> isize {
+            self.calendar_grid().map_or(0, |grid| grid.rows.len() as isize)
+        }
+
+        #[unsafe(method(accessibilityColumnCount))]
+        fn accessibilityColumnCount(&self) -> isize {
+            self.calendar_grid().map_or(0, |grid| grid.column_count() as isize)
+        }
+
+        #[unsafe(method_id(accessibilityHeader))]
+        fn accessibilityHeader(&self) -> Option<Retained<Element>> {
+            (|| {
+                let tree = self.tree()?;
+                let grid = self.calendar_grid()?;
+                tree.element(tree.parent(*grid.headers.first()?)?)
             })()
+        }
+
+        #[unsafe(method_id(accessibilityColumnHeaderUIElements))]
+        fn accessibilityColumnHeaderUIElements(&self) -> Retained<NSArray<Element>> {
+            if let (Some(tree), Some(grid)) = (self.tree(), self.calendar_grid()) {
+                element_array(&*tree, grid.headers)
+            } else {
+                NSArray::new()
+            }
+        }
+
+        #[unsafe(method_id(accessibilitySelectedCells))]
+        fn accessibilitySelectedCells(&self) -> Retained<NSArray<Element>> {
+            self.selected_children()
+        }
+
+        #[unsafe(method_id(accessibilityCellForColumn:row:))]
+        fn accessibilityCellForColumn_row(&self, column: isize, row: isize) -> Option<Retained<Element>> {
+            (|| {
+                let grid = self.calendar_grid()?;
+                let cells = grid.rows.get(usize::try_from(row).ok()?)?;
+                self.tree()?.element(*cells.get(usize::try_from(column).ok()?)?)
+            })()
+        }
+
+        #[unsafe(method(accessibilityRowIndexRange))]
+        fn accessibilityRowIndexRange(&self) -> NSRange {
+            self.cell_position().map_or(NSRange::new(0, 0), |(row, _)| NSRange::new(row, 1))
+        }
+
+        #[unsafe(method(accessibilityColumnIndexRange))]
+        fn accessibilityColumnIndexRange(&self) -> NSRange {
+            self.cell_position().map_or(NSRange::new(0, 0), |(_, col)| NSRange::new(col, 1))
         }
 
         /// Sets the accessibility element’s currently selected children.
@@ -288,8 +377,15 @@ define_class!(
         #[unsafe(method_id(accessibilityValueDescription))]
         fn accessibilityValueDescription(&self) -> Option<Retained<NSString>> {
             (|| -> Option<Retained<NSString>> {
-                let axis = self.kind().axis()?;
-                let ScrollData::ScrollContainer(data) = self.state()?.scroll else {
+                let node = self.state()?;
+                let Some(axis) = self.kind().axis() else {
+                    // https://www.w3.org/TR/core-aam-1.2/#aria-valuetext
+                    if !node.has_value_text {
+                        return None;
+                    }
+                    return Some(NSString::from_str(&self.tree()?.value(self.key())?));
+                };
+                let ScrollData::ScrollContainer(data) = node.scroll else {
                     return None;
                 };
                 let size = match axis {
@@ -323,27 +419,31 @@ define_class!(
         /// Returns the minimum value for the accessibility element.
         #[unsafe(method_id(accessibilityMinValue))]
         fn accessibilityMinValue(&self) -> Option<Retained<NSNumber>> {
-            self.scroll_limit(0.0)
+            self.value_bounds().map(|(minimum, _)| NSNumber::new_f64(minimum))
         }
 
         /// Returns the maximum value for the accessibility element.
         #[unsafe(method_id(accessibilityMaxValue))]
         fn accessibilityMaxValue(&self) -> Option<Retained<NSNumber>> {
-            self.scroll_limit(1.0)
+            self.value_bounds().map(|(_, maximum)| NSNumber::new_f64(maximum))
         }
 
         /// Sets the accessibility element’s value.
         #[unsafe(method(setAccessibilityValue:))]
         fn setAccessibilityValue(&self, value: Option<&AnyObject>) {
-            let Some(axis) = self.kind().axis() else {
+            let Some(node) = self.state() else {
                 return;
             };
             let Some(value) = value.and_then(|value| value.downcast_ref::<NSNumber>()) else {
                 return;
             };
             let value = value.doubleValue();
-            if self.state().is_some() && value.is_finite() && (0.0..=1.0).contains(&value) {
-                self.dispatch(axis.event(ScrollAmount::GoToPercentage(value * 100.)));
+            if let Some(axis) = self.kind().axis() {
+                if node.enabled && (0.0..=1.0).contains(&value) {
+                    self.dispatch(axis.event(ScrollAmount::GoToPercentage(value * 100.)));
+                }
+            } else if let Some(event) = node.set_range_event(value) {
+                self.dispatch(event);
             }
         }
 
@@ -432,10 +532,36 @@ define_class!(
                 if let Some(action) = Action::from_selector(selector) {
                     return action.event(&node, self.kind()).is_some();
                 }
+                if selector == sel!(accessibilityRows)
+                    || selector == sel!(accessibilityRowCount)
+                    || selector == sel!(accessibilityColumnCount)
+                    || selector == sel!(accessibilityHeader)
+                    || selector == sel!(accessibilityColumnHeaderUIElements)
+                    || selector == sel!(accessibilitySelectedCells)
+                    || selector == sel!(accessibilityCellForColumn:row:)
+                {
+                    return self.kind().is_node() && node.role == Role::Calendar;
+                }
+                if selector == sel!(accessibilityRowIndexRange)
+                    || selector == sel!(accessibilityColumnIndexRange)
+                {
+                    return self.kind().is_node() && node.role == Role::GridCell;
+                }
                 if selector == sel!(accessibilityNumberOfCharacters)
                     || selector == sel!(accessibilityStringForRange:)
                 {
-                    return self.kind().is_node() && matches!(node.role, Role::Label | Role::TextInput);
+                    return self.kind().is_node()
+                        && matches!(
+                            node.role,
+                            Role::Label | Role::Option | Role::TextInput | Role::TextArea
+                        );
+                }
+                if selector == sel!(isAccessibilityExpanded)
+                    || selector == sel!(setAccessibilityExpanded:)
+                {
+                    return self.kind().is_node()
+                        && node.expanded.is_some()
+                        && (node.enabled || selector == sel!(isAccessibilityExpanded));
                 }
                 if selector == sel!(accessibilitySelectedChildren)
                     || selector == sel!(isAccessibilityRequired)
@@ -445,21 +571,25 @@ define_class!(
                 if selector == sel!(isAccessibilitySelected) {
                     return self.kind().is_node() && node.selected.is_some();
                 }
-                if selector == sel!(accessibilityOrientation)
-                    || selector == sel!(accessibilityMinValue)
+                if selector == sel!(accessibilityMinValue)
                     || selector == sel!(accessibilityMaxValue)
-                    || selector == sel!(accessibilityValueDescription)
                 {
+                    return !self.kind().is_node() || node.range_value.is_some();
+                }
+                if selector == sel!(accessibilityValueDescription) {
+                    return !self.kind().is_node() || node.has_value_text;
+                }
+                if selector == sel!(accessibilityOrientation) {
                     return !self.kind().is_node();
                 }
                 if selector == sel!(setAccessibilityValue:) {
-                    return node.enabled && !self.kind().is_node();
+                    return (node.enabled && !self.kind().is_node()) || node.writable_range().is_some();
                 }
                 if selector == sel!(setAccessibilitySelectedChildren:) {
                     return node.enabled && self.kind().is_node() && node.selection_group.is_some();
                 }
                 if selector == sel!(setAccessibilityFocused:) {
-                    return node.enabled && self.kind().is_node() && node.role.is_keyboard_focusable();
+                    return node.enabled && self.kind().is_node() && node.keyboard_focusable;
                 }
                 if selector == sel!(setAccessibilitySelected:) {
                     return node.enabled && self.kind().is_node() && node.selected.is_some();
@@ -585,10 +715,36 @@ impl Element {
             .unwrap_or_default()
     }
 
-    fn scroll_limit(&self, value: f64) -> Option<Retained<NSNumber>> {
-        self.kind().axis()?;
-        self.state()?;
-        Some(NSNumber::new_f64(value))
+    fn selected_children(&self) -> Retained<NSArray<Element>> {
+        if !self.kind().is_node() {
+            return NSArray::new();
+        }
+        let Some(tree) = self.tree() else {
+            return NSArray::new();
+        };
+        element_array(&*tree, tree.selection(self.key()))
+    }
+
+    fn calendar_grid(&self) -> Option<CalendarGrid> {
+        if !self.kind().is_node() {
+            return None;
+        }
+        self.tree()?.calendar_grid(self.key())
+    }
+
+    fn cell_position(&self) -> Option<(usize, usize)> {
+        self.calendar_grid()?.position(self.key())
+    }
+
+    fn value_bounds(&self) -> Option<(f64, f64)> {
+        let node = self.state()?;
+        if self.kind().is_node() {
+            let range = node.range_value?;
+            Some((range.minimum, range.maximum))
+        } else {
+            // AppKit scroll bars use a fraction of the scrollable length.
+            Some((0.0, 1.0))
+        }
     }
 
     fn scroll_bar(&self, axis: Axis) -> Option<Retained<Element>> {
@@ -616,13 +772,21 @@ impl Element {
         if !self.kind().is_node() {
             return Some(NSString::from_str("AXScrollBar"));
         }
-        Some(NSString::from_str(
-            if matches!(node.scroll, ScrollData::ScrollContainer(_)) {
-                "AXScrollArea"
-            } else {
-                role_name(node.role)
-            },
-        ))
+        let scrollable = matches!(node.scroll, ScrollData::ScrollContainer(_));
+        Some(NSString::from_str(role_name(
+            node.role,
+            scrollable,
+            node.selected.is_some(),
+        )))
+    }
+
+    fn subrole(&self) -> Option<Retained<NSString>> {
+        if !self.kind().is_node() {
+            return None;
+        }
+        let role = self.state()?.role;
+        let named_region = role == Role::Region && !self.tree()?.name(self.key())?.is_empty();
+        subrole_name(role, named_region).map(NSString::from_str)
     }
 
     fn window(&self) -> Option<Retained<AnyObject>> {
@@ -651,7 +815,7 @@ impl Element {
         let node = self.state()?;
         let tree = self.tree()?;
         let value = tree.value(self.key())?;
-        if node.role == Role::Label && value.is_empty() {
+        if matches!(node.role, Role::Label | Role::Option) && value.is_empty() {
             tree.name(self.key())
         } else {
             Some(value)
@@ -659,23 +823,50 @@ impl Element {
     }
 }
 
-fn role_name(role: Role) -> &'static str {
+fn element_array(
+    tree: &dyn AccessTreeAdapter,
+    keys: impl IntoIterator<Item = AccessKey>,
+) -> Retained<NSArray<Element>> {
+    let elements: Vec<_> = keys
+        .into_iter()
+        .filter(|key| tree.is_included(*key))
+        .filter_map(|key| tree.element(key))
+        .collect();
+    NSArray::from_retained_slice(&elements)
+}
+
+// https://www.w3.org/TR/core-aam-1.2/#mapping_role_table
+// Only a general-purpose container becomes a scroll area. A scrollable
+// editor, landmark or table keeps its primary role and its scroll actions.
+fn role_name(role: Role, scrollable: bool, selectable: bool) -> &'static str {
     match role {
-        Role::Window | Role::Group => "AXGroup",
+        Role::Window | Role::GenericContainer | Role::Group if scrollable => "AXScrollArea",
+        Role::Window
+        | Role::Group
+        | Role::Navigation
+        | Role::Main
+        | Role::Region
+        | Role::Status => "AXGroup",
         Role::GenericContainer => "AXUnknown",
         Role::Button => "AXButton",
         Role::CheckBox => "AXCheckBox",
         Role::ComboBox => "AXComboBox",
-        Role::Label => "AXStaticText",
+        Role::Label | Role::Option => "AXStaticText",
+        Role::Heading => "AXHeading",
         Role::Link => "AXLink",
         Role::Image => "AXImage",
         Role::TextInput => "AXTextField",
-        Role::List => "AXList",
-        Role::ListItem => "AXRow",
+        Role::TextArea => "AXTextArea",
+        Role::Calendar => "AXTable",
+        Role::ColumnHeader | Role::GridCell => "AXCell",
+        Role::List | Role::ListBox => "AXList",
+        Role::ListItem if !selectable => "AXGroup",
+        Role::ListItem | Role::Row => "AXRow",
         Role::Menu => "AXMenu",
         Role::MenuItem => "AXMenuItem",
         Role::ProgressBar => "AXProgressIndicator",
         Role::RadioButton => "AXRadioButton",
+        Role::RadioGroup => "AXRadioGroup",
         Role::ScrollBar => "AXScrollBar",
         Role::Slider => "AXSlider",
         Role::TabList => "AXTabGroup",
@@ -684,5 +875,15 @@ fn role_name(role: Role) -> &'static str {
         Role::Tree => "AXOutline",
         Role::TreeItem => "AXRow",
         Role::Separator => "AXSplitter",
+    }
+}
+
+fn subrole_name(role: Role, named_region: bool) -> Option<&'static str> {
+    match role {
+        Role::Navigation => Some("AXLandmarkNavigation"),
+        Role::Main => Some("AXLandmarkMain"),
+        Role::Region if named_region => Some("AXLandmarkRegion"),
+        Role::Status => Some("AXApplicationStatus"),
+        _ => None,
     }
 }

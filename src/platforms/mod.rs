@@ -6,6 +6,8 @@ mod macos_platform;
 
 mod access_platform;
 mod blank_platform;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+mod calendar;
 
 pub use access_platform::AccessPlatform;
 pub use blank_platform::BlankPlatform;

@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -58,11 +58,33 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
-    ExpandCollapseState_PartiallyExpanded, SupportedTextSelection_Multiple,
-    StructureChangeType_ChildrenInvalidated, SupportedTextSelection_None, TextUnit_Document,
+    ExpandCollapseState_PartiallyExpanded, HeadingLevel1, StructureChangeType_ChildrenInvalidated,
+    SupportedTextSelection_Multiple, SupportedTextSelection_None, TextUnit_Document,
     TextUnit_Format, TextUnit_Line, TextUnit_Page, TextUnit_Paragraph, TextUnit_Word,
-    UIA_E_NOTSUPPORTED, UIA_SelectionItemIsSelectedPropertyId, UiaClientsAreListening,
-    UiaRaiseStructureChangedEvent,
+    UIA_AriaPropertiesPropertyId, UIA_AriaRolePropertyId, UIA_E_NOTSUPPORTED,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_FullDescriptionPropertyId,
+    UIA_HeadingLevelPropertyId, UIA_LocalizedControlTypePropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UiaClientsAreListening, UiaRaiseStructureChangedEvent,
+};
+use windows::Win32::UI::Accessibility::{
+    IGridItemProvider, IGridItemProvider_Impl, IGridProvider, IGridProvider_Impl,
+    ITableItemProvider, ITableItemProvider_Impl, ITableProvider, ITableProvider_Impl,
+    RowOrColumnMajor, RowOrColumnMajor_RowMajor, UIA_CalendarControlTypeId,
+    UIA_CustomLandmarkTypeId, UIA_DataItemControlTypeId, UIA_E_ELEMENTNOTENABLED,
+    UIA_GridItemPatternId, UIA_GridPatternId, UIA_HeaderItemControlTypeId,
+    UIA_LandmarkTypePropertyId, UIA_LocalizedLandmarkTypePropertyId, UIA_MainLandmarkTypeId,
+    UIA_NavigationLandmarkTypeId, UIA_TableItemPatternId, UIA_TablePatternId,
+};
+use windows::Win32::UI::Accessibility::{
+    IRangeValueProvider, IRangeValueProvider_Impl, UIA_E_INVALIDOPERATION,
+    UIA_IsRangeValuePatternAvailablePropertyId, UIA_RangeValueIsReadOnlyPropertyId,
+    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
+    UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId,
+    UIA_RangeValueValuePropertyId,
+};
+use windows::Win32::UI::Accessibility::{
+    IValueProvider, IValueProvider_Impl, UIA_IsValuePatternAvailablePropertyId,
+    UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_GETOBJECT, WM_NCDESTROY};
@@ -73,9 +95,10 @@ use crate::ExpandCollapseState::ExpandCollapseState as NodeExpandCollapseState;
 use crate::access_tree::WeakAccessTree;
 use crate::access_window::AccessNodeContext;
 use crate::platforms::AccessPlatform;
+use crate::platforms::calendar::{CalendarGrid, calendar_for};
 use crate::{
     AccessEvent, AccessKey, AccessProperty, AccessPropertyValue, AccessRect, AccessTree,
-    AccessWindow, LiveSetting, Role, ScrollData, ScrollEvent, SelectionData,
+    AccessWindow, LiveSetting, RangeValue, Role, ScrollData, ScrollEvent, SelectionData,
 };
 
 // https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-providersoverview
@@ -94,11 +117,25 @@ fn bool_variant(value: bool) -> VARIANT {
     value.into()
 }
 
+// https://www.w3.org/TR/core-aam-1.2/#aria-valuetext
+// A range can expose a human-readable Value alongside its numeric RangeValue.
+fn range_text<U: AccessNodeContext>(node: &crate::AccessNode<U>) -> Option<&str> {
+    node.range_value()?;
+    node.value_text()
+}
+
 const fn uia_property_id(property: AccessProperty) -> UIA_PROPERTY_ID {
     match property {
         AccessProperty::Name => UIA_NamePropertyId,
         AccessProperty::Value => UIA_ValueValuePropertyId,
+        AccessProperty::RangeValue => UIA_RangeValueValuePropertyId,
+        AccessProperty::RangeMinimum => UIA_RangeValueMinimumPropertyId,
+        AccessProperty::RangeMaximum => UIA_RangeValueMaximumPropertyId,
+        AccessProperty::RangeSmallChange => UIA_RangeValueSmallChangePropertyId,
+        AccessProperty::RangeLargeChange => UIA_RangeValueLargeChangePropertyId,
+        AccessProperty::RangeReadOnly => UIA_RangeValueIsReadOnlyPropertyId,
         AccessProperty::Checked => UIA_ToggleToggleStatePropertyId,
+        AccessProperty::Expanded => UIA_ExpandCollapseExpandCollapseStatePropertyId,
     }
 }
 
@@ -110,8 +147,22 @@ fn uia_property_variant(
         (AccessProperty::Name | AccessProperty::Value, AccessPropertyValue::Text(value)) => {
             Some(string_variant(value))
         }
+        (
+            AccessProperty::RangeValue
+            | AccessProperty::RangeMinimum
+            | AccessProperty::RangeMaximum
+            | AccessProperty::RangeSmallChange
+            | AccessProperty::RangeLargeChange,
+            AccessPropertyValue::Number(value),
+        ) => Some(value.into()),
+        (AccessProperty::RangeReadOnly, AccessPropertyValue::Bool(value)) => {
+            Some(bool_variant(value))
+        }
         (AccessProperty::Checked, AccessPropertyValue::Bool(value)) => {
             Some(i32_variant(uia_toggle_state(value).0))
+        }
+        (AccessProperty::Expanded, AccessPropertyValue::Expanded(state)) => {
+            Some(i32_variant(uia_expansion(state).0))
         }
         _ => None,
     }
@@ -121,16 +172,21 @@ const fn control_type(role: Role) -> i32 {
     match role {
         Role::Window => UIA_WindowControlTypeId.0,
         Role::GenericContainer => UIA_PaneControlTypeId.0,
-        Role::Group => UIA_GroupControlTypeId.0,
+        Role::Group | Role::Navigation | Role::Main | Role::Region | Role::Status => {
+            UIA_GroupControlTypeId.0
+        }
+        Role::Calendar => UIA_CalendarControlTypeId.0,
+        Role::Row | Role::GridCell => UIA_DataItemControlTypeId.0,
+        Role::ColumnHeader => UIA_HeaderItemControlTypeId.0,
         Role::Button => UIA_ButtonControlTypeId.0,
         Role::CheckBox => UIA_CheckBoxControlTypeId.0,
         Role::ComboBox => UIA_ComboBoxControlTypeId.0,
-        Role::Label => UIA_TextControlTypeId.0,
+        Role::Label | Role::Heading => UIA_TextControlTypeId.0,
         Role::Link => UIA_HyperlinkControlTypeId.0,
         Role::Image => UIA_ImageControlTypeId.0,
-        Role::TextInput => UIA_EditControlTypeId.0,
-        Role::List => UIA_ListControlTypeId.0,
-        Role::ListItem => UIA_ListItemControlTypeId.0,
+        Role::TextInput | Role::TextArea => UIA_EditControlTypeId.0,
+        Role::List | Role::ListBox | Role::RadioGroup => UIA_ListControlTypeId.0,
+        Role::ListItem | Role::Option => UIA_ListItemControlTypeId.0,
         Role::Menu => UIA_MenuControlTypeId.0,
         Role::MenuItem => UIA_MenuItemControlTypeId.0,
         Role::ProgressBar => UIA_ProgressBarControlTypeId.0,
@@ -150,6 +206,13 @@ fn is_content_element(role: Role) -> bool {
     role != Role::GenericContainer
 }
 
+fn uia_focus<T: AccessWindow, U: AccessNodeContext>(
+    tree: &AccessTree<T, U>,
+    root: AccessKey,
+) -> Option<AccessKey> {
+    tree.navigation_target(tree.get_focus(root)?)
+}
+
 fn uia_live_setting(live_setting: LiveSetting) -> i32 {
     match live_setting {
         LiveSetting::Off => UiaOff.0,
@@ -163,6 +226,15 @@ fn uia_toggle_state(checked: bool) -> ToggleState {
         ToggleState_On
     } else {
         ToggleState_Off
+    }
+}
+
+fn uia_expansion(state: NodeExpandCollapseState) -> ExpandCollapseState {
+    match state {
+        NodeExpandCollapseState::Collapsed => ExpandCollapseState_Collapsed,
+        NodeExpandCollapseState::Expanded => ExpandCollapseState_Expanded,
+        NodeExpandCollapseState::PartiallyExpanded => ExpandCollapseState_PartiallyExpanded,
+        NodeExpandCollapseState::LeafNode => ExpandCollapseState_LeafNode,
     }
 }
 
@@ -181,7 +253,7 @@ fn element_not_available() -> windows_core::Error {
     windows_core::Error::from_hresult(windows_core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
 }
 
-fn selection_not_supported() -> windows_core::Error {
+fn pattern_not_supported() -> windows_core::Error {
     windows_core::Error::from_hresult(windows_core::HRESULT(UIA_E_NOTSUPPORTED as i32))
 }
 
@@ -196,7 +268,7 @@ fn find_selection_group<T: AccessWindow, U: AccessNodeContext>(
         node.selection_data(),
         Some(SelectionData::SelectionGroupItem(_))
     ) {
-        return Err(selection_not_supported());
+        return Err(pattern_not_supported());
     }
     drop(node);
 
@@ -215,7 +287,7 @@ fn find_selection_group<T: AccessWindow, U: AccessNodeContext>(
         ancestor = access_tree.get_parent(candidate);
     }
 
-    Err(selection_not_supported())
+    Err(pattern_not_supported())
 }
 
 fn selected_items_in_group<T: AccessWindow, U: AccessNodeContext>(
@@ -229,7 +301,7 @@ fn selected_items_in_group<T: AccessWindow, U: AccessNodeContext>(
         node.selection_data(),
         Some(SelectionData::SelectionGroup(_))
     ) {
-        return Err(selection_not_supported());
+        return Err(pattern_not_supported());
     }
     drop(node);
 
@@ -247,6 +319,9 @@ fn selected_items_in_group<T: AccessWindow, U: AccessNodeContext>(
         let node = access_tree
             .get_node(candidate)
             .ok_or_else(element_not_available)?;
+        if node.hidden() {
+            continue;
+        }
         let is_nested_group = matches!(
             node.selection_data(),
             Some(SelectionData::SelectionGroup(_))
@@ -347,6 +422,7 @@ struct WindowsPlatformState {
     id: usize,
     /// Guard for the platform's successful COM initialization, if it has been registered.
     com_apartment: OnceCell<ComApartment>,
+    focus_request: Cell<Option<u64>>,
 }
 
 /// RAII guard that balances one successful call to `CoInitializeEx` with `CoUninitialize`.
@@ -449,6 +525,7 @@ impl WindowsPlatform {
             state: Rc::new(WindowsPlatformState {
                 id: NEXT_PLATFORM_ID.fetch_add(1, Ordering::Relaxed),
                 com_apartment: OnceCell::new(),
+                focus_request: Cell::new(None),
             }),
         }
     }
@@ -465,8 +542,14 @@ impl Default for WindowsPlatform {
     IRawElementProviderFragment,
     IRawElementProviderFragmentRoot,
     IToggleProvider,
+    IRangeValueProvider,
+    IValueProvider,
     ITextProvider,
     ITextRangeProvider,
+    IGridProvider,
+    IGridItemProvider,
+    ITableProvider,
+    ITableItemProvider,
     ISelectionProvider,
     ISelectionItemProvider,
     IInvokeProvider,
@@ -489,12 +572,75 @@ impl<T: AccessWindow, U: AccessNodeContext> WindowsProvider<T, U> {
     fn access_tree(&self) -> windows_core::Result<AccessTree<T, U>> {
         self.access_tree
             .upgrade()
-            .filter(|tree| !tree.is_hidden(self.node))
+            .filter(|tree| tree.navigation_target(self.node) == Some(self.node))
             .ok_or_else(element_not_available)
     }
 
+    fn provider_for(&self, node: AccessKey) -> IRawElementProviderSimple {
+        WindowsProvider {
+            platform: self.platform.clone(),
+            access_tree: self.access_tree.clone(),
+            node,
+            text_range: None,
+        }
+        .into()
+    }
+
+    fn enabled_action_target(&self) -> windows_core::Result<AccessTree<T, U>> {
+        let tree = self.access_tree()?;
+        if !tree
+            .get_node(self.node)
+            .ok_or_else(element_not_available)?
+            .enabled()
+        {
+            return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                UIA_E_ELEMENTNOTENABLED as i32,
+            )));
+        }
+        Ok(tree)
+    }
+
+    // Clients may retain the pattern while the control's range changes.
+    fn range_value(&self) -> windows_core::Result<RangeValue> {
+        let tree = self.access_tree()?;
+        tree.get_node(self.node)
+            .ok_or_else(element_not_available)?
+            .range_value()
+            .ok_or_else(pattern_not_supported)
+    }
+
+    fn with_range_text<R>(&self, read: impl FnOnce(&str) -> R) -> windows_core::Result<R> {
+        let tree = self.access_tree()?;
+        let node = tree.get_node(self.node).ok_or_else(element_not_available)?;
+        range_text(&node)
+            .map(read)
+            .ok_or_else(pattern_not_supported)
+    }
+
+    fn provider_array(&self, nodes: &[AccessKey]) -> windows_core::Result<*mut SAFEARRAY> {
+        let count = i32::try_from(nodes.len())
+            .map_err(|_| windows_core::Error::from_hresult(E_OUTOFMEMORY))?;
+        let array = unsafe { SafeArrayCreateVector(VT_UNKNOWN, 0, count as u32) };
+        if array.is_null() {
+            return Err(windows_core::Error::from_hresult(E_OUTOFMEMORY));
+        }
+
+        for (index, &key) in nodes.iter().enumerate() {
+            let provider = self.provider_for(key);
+            // SAFETY: The index is in bounds. VT_UNKNOWN takes the interface
+            // pointer directly and AddRefs it for the lifetime of the array.
+            if let Err(error) =
+                unsafe { SafeArrayPutElement(array, &(index as i32), provider.as_raw()) }
+            {
+                let _ = unsafe { SafeArrayDestroy(array) };
+                return Err(error);
+            }
+        }
+        Ok(array)
+    }
+
     fn dispatch_selection_action(&self, event: AccessEvent) -> windows_core::Result<()> {
-        let access_tree = self.access_tree()?;
+        let access_tree = self.enabled_action_target()?;
         let selection_group = find_selection_group(&access_tree, self.node)?;
         let previous_selection = selected_items_in_group(&access_tree, selection_group)?;
 
@@ -502,18 +648,16 @@ impl<T: AccessWindow, U: AccessNodeContext> WindowsProvider<T, U> {
             .dispatch_access_event(self.node, event)
             .map_err(|_| element_not_available())?;
 
+        // Selecting an option can synchronously dismiss the entire popup.
+        if access_tree.is_hidden(selection_group) {
+            return Ok(());
+        }
         let current_selection = selected_items_in_group(&access_tree, selection_group)?;
         raise_selection_item_events(&previous_selection, &current_selection, |node, event_id| {
             if !access_tree.contains_node(node) {
                 return Err(element_not_available());
             }
-            let provider: IRawElementProviderSimple = WindowsProvider {
-                platform: self.platform.clone(),
-                access_tree: self.access_tree.clone(),
-                node,
-                text_range: None,
-            }
-            .into();
+            let provider = self.provider_for(node);
             unsafe { UiaRaiseAutomationEvent(&provider, event_id) }
         })
     }
@@ -572,10 +716,17 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for WindowsPlat
         result
     }
 
+    fn wants_name_changes(&self) -> bool {
+        unsafe { UiaClientsAreListening() }.as_bool()
+    }
+
     fn children_changed(&self, node: AccessKey, access_tree: &AccessTree<T, U>) -> Result<(), ()> {
-        if !unsafe { UiaClientsAreListening() }.as_bool() || access_tree.is_hidden(node) {
+        if !unsafe { UiaClientsAreListening() }.as_bool() {
             return Ok(());
         }
+        let Some(node) = access_tree.navigation_target(node) else {
+            return Ok(());
+        };
         if access_tree
             .get_node_root(node)
             .and_then(|root| access_tree.get_root_window(root))
@@ -602,9 +753,9 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for WindowsPlat
     }
 
     fn focus_changed(&self, node: AccessKey, access_tree: &AccessTree<T, U>) -> Result<(), ()> {
-        if access_tree.is_hidden(node) {
+        let Some(node) = access_tree.navigation_target(node) else {
             return Ok(());
-        }
+        };
         let provider: IRawElementProviderSimple = WindowsProvider {
             platform: self.state.clone(),
             access_tree: access_tree.downgrade(),
@@ -625,6 +776,9 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for WindowsPlat
         new_value: AccessPropertyValue<'_>,
         access_tree: &AccessTree<T, U>,
     ) -> Result<(), ()> {
+        if access_tree.navigation_target(node) != Some(node) {
+            return Ok(());
+        }
         let property_id = uia_property_id(property);
         let old_value = uia_property_variant(property, old_value).ok_or(())?;
         let new_value = uia_property_variant(property, new_value).ok_or(())?;
@@ -699,7 +853,21 @@ where
             return provider.cast();
         }
 
-        if pattern_id == UIA_InvokePatternId && node.role() == Role::Button {
+        // https://learn.microsoft.com/windows/win32/winauto/uiauto-supportslidercontroltype
+        if pattern_id == UIA_RangeValuePatternId && node.range_value().is_some() {
+            return self.to_interface::<IRangeValueProvider>().cast();
+        }
+        if pattern_id == UIA_ValuePatternId && range_text(&node).is_some() {
+            return self.to_interface::<IValueProvider>().cast();
+        }
+
+        // https://www.w3.org/TR/core-aam-1.2/#role-map-option
+        if pattern_id == UIA_InvokePatternId
+            && matches!(
+                node.role(),
+                Role::Button | Role::Link | Role::Option | Role::GridCell
+            )
+        {
             let provider: IInvokeProvider = self.to_interface();
             return provider.cast();
         }
@@ -707,6 +875,24 @@ where
         if pattern_id == UIA_TextPatternId && node.role() == Role::Label {
             let provider: ITextProvider = self.to_interface();
             return provider.cast();
+        }
+
+        // https://learn.microsoft.com/windows/win32/winauto/uiauto-supportcalendarcontroltype
+        if node.role() == Role::Calendar {
+            if pattern_id == UIA_GridPatternId {
+                return self.to_interface::<IGridProvider>().cast();
+            }
+            if pattern_id == UIA_TablePatternId {
+                return self.to_interface::<ITableProvider>().cast();
+            }
+        }
+        if node.role() == Role::GridCell && calendar_for(&access_tree, self.node).is_some() {
+            if pattern_id == UIA_GridItemPatternId {
+                return self.to_interface::<IGridItemProvider>().cast();
+            }
+            if pattern_id == UIA_TableItemPatternId {
+                return self.to_interface::<ITableItemProvider>().cast();
+            }
         }
 
         if pattern_id == UIA_SelectionPatternId
@@ -729,7 +915,12 @@ where
             return provider.cast();
         }
 
+        // Tree items expose this pattern even for leaves. Other controls
+        // opt in via their expanded state, including disclosures and combos.
+        // https://learn.microsoft.com/windows/win32/winauto/uiauto-supporttreeitemcontroltype
         if pattern_id == UIA_ExpandCollapsePatternId
+            && (node.role() == Role::TreeItem
+                || node.expanded() != NodeExpandCollapseState::LeafNode)
         {
             let provider: IExpandCollapseProvider = self.to_interface();
             return provider.cast();
@@ -760,8 +951,112 @@ where
                 .ok_or_else(element_not_available)?;
             return Ok(string_variant(&name));
         }
+        // https://www.w3.org/TR/core-aam-1.2/#aria-description
+        if property_id == UIA_FullDescriptionPropertyId && !node.description().is_empty() {
+            return Ok(string_variant(node.description()));
+        }
         if property_id == UIA_ValueValuePropertyId {
-            return Ok(string_variant(node.value()));
+            return Ok(string_variant(
+                range_text(&node).unwrap_or_else(|| node.value()),
+            ));
+        }
+        if property_id == UIA_IsValuePatternAvailablePropertyId {
+            return Ok(bool_variant(range_text(&node).is_some()));
+        }
+        if property_id == UIA_ValueIsReadOnlyPropertyId && range_text(&node).is_some() {
+            return Ok(bool_variant(true));
+        }
+        if property_id == UIA_IsRangeValuePatternAvailablePropertyId {
+            return Ok(bool_variant(node.range_value().is_some()));
+        }
+        if let Some(range) = node.range_value() {
+            if property_id == UIA_RangeValueValuePropertyId {
+                return Ok(range.value.into());
+            }
+            if property_id == UIA_RangeValueMinimumPropertyId {
+                return Ok(range.minimum.into());
+            }
+            if property_id == UIA_RangeValueMaximumPropertyId {
+                return Ok(range.maximum.into());
+            }
+            if property_id == UIA_RangeValueSmallChangePropertyId {
+                return Ok(range.small_change.into());
+            }
+            if property_id == UIA_RangeValueLargeChangePropertyId {
+                return Ok(range.large_change.into());
+            }
+            if property_id == UIA_RangeValueIsReadOnlyPropertyId {
+                return Ok(bool_variant(range.read_only));
+            }
+        }
+        // Core-AAM exposes a region as a landmark only while it has a name.
+        // https://www.w3.org/TR/core-aam-1.2/#role-map-region
+        let role_property = property_id == UIA_LocalizedControlTypePropertyId
+            || property_id == UIA_AriaRolePropertyId;
+        if role_property
+            || property_id == UIA_LandmarkTypePropertyId
+            || property_id == UIA_LocalizedLandmarkTypePropertyId
+        {
+            let landmark = match role {
+                Role::Navigation => Some((UIA_NavigationLandmarkTypeId, "navigation")),
+                Role::Main => Some((UIA_MainLandmarkTypeId, "main")),
+                Role::Region
+                    if access_tree
+                        .accessible_name(self.node)
+                        .is_some_and(|s| !s.is_empty()) =>
+                {
+                    Some((UIA_CustomLandmarkTypeId, "region"))
+                }
+                _ => None,
+            };
+            if let Some((id, name)) = landmark {
+                return Ok(if property_id == UIA_LandmarkTypePropertyId {
+                    i32_variant(id.0)
+                } else {
+                    string_variant(name)
+                });
+            }
+        }
+        if role_property {
+            match role {
+                Role::Heading => return Ok(string_variant("heading")),
+                Role::Status => return Ok(string_variant("status")),
+                Role::Row => return Ok(string_variant("row")),
+                Role::GridCell if property_id == UIA_LocalizedControlTypePropertyId => {
+                    return Ok(string_variant("item"));
+                }
+                Role::GridCell => return Ok(string_variant("gridcell")),
+                Role::RadioGroup if property_id == UIA_AriaRolePropertyId => {
+                    return Ok(string_variant("radiogroup"));
+                }
+                Role::TextArea if property_id == UIA_AriaRolePropertyId => {
+                    return Ok(string_variant("textbox"));
+                }
+                _ => {}
+            }
+        }
+        if property_id == UIA_AriaPropertiesPropertyId && role == Role::TextArea {
+            return Ok(string_variant("multiline=true"));
+        }
+        if role == Role::Heading {
+            // https://www.w3.org/TR/core-aam-1.2/#role-map-heading
+            // https://www.w3.org/TR/core-aam-1.2/#aria-level-on-heading
+            if property_id == UIA_HeadingLevelPropertyId {
+                return Ok(i32_variant(
+                    HeadingLevel1.0 + i32::from(node.heading_level()) - 1,
+                ));
+            }
+            if property_id == UIA_AriaPropertiesPropertyId {
+                return Ok(string_variant(&alloc::format!(
+                    "level={}",
+                    node.heading_level()
+                )));
+            }
+        }
+        if property_id == UIA_ExpandCollapseExpandCollapseStatePropertyId
+            && (role == Role::TreeItem || node.expanded() != NodeExpandCollapseState::LeafNode)
+        {
+            return Ok(i32_variant(uia_expansion(node.expanded()).0));
         }
         if property_id == UIA_ToggleToggleStatePropertyId && role == Role::CheckBox {
             return Ok(i32_variant(uia_toggle_state(node.checked()).0));
@@ -798,10 +1093,15 @@ where
             return Ok(bool_variant(node.enabled()));
         }
         if property_id == UIA_IsKeyboardFocusablePropertyId {
-            return Ok(bool_variant(role.is_keyboard_focusable()));
+            return Ok(bool_variant(node.is_keyboard_focusable()));
         }
         if property_id == UIA_HasKeyboardFocusPropertyId {
-            return Ok(bool_variant(access_tree.is_focused(self.node)));
+            let root = access_tree
+                .get_node_root(self.node)
+                .ok_or_else(element_not_available)?;
+            return Ok(bool_variant(
+                uia_focus(&access_tree, root) == Some(self.node),
+            ));
         }
 
         Ok(VARIANT::default())
@@ -829,6 +1129,76 @@ where
         };
 
         unsafe { UiaHostProviderFromHwnd(get_window_handle(&window)?) }
+    }
+}
+
+// The formatted string is for reading. Writes use RangeValue in the widget's
+// native units, so there is no need to parse a translated time or unit.
+#[allow(non_snake_case)]
+impl<T: AccessWindow, U: AccessNodeContext> IValueProvider_Impl for WindowsProvider_Impl<T, U> {
+    fn SetValue(&self, _value: &windows_core::PCWSTR) -> windows_core::Result<()> {
+        self.enabled_action_target()?;
+        self.with_range_text(|_| ())?;
+        Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+            UIA_E_INVALIDOPERATION as i32,
+        )))
+    }
+
+    fn Value(&self) -> windows_core::Result<BSTR> {
+        self.with_range_text(|text| BSTR::from(text))
+    }
+
+    fn IsReadOnly(&self) -> windows_core::Result<BOOL> {
+        self.with_range_text(|_| TRUE)
+    }
+}
+
+// Keep values in the control's own units. UIA clients can calculate percentages
+// from Value, Minimum and Maximum, including when the range does not start at 0.
+// https://learn.microsoft.com/windows/win32/winauto/uiauto-implementingrangevalue
+#[allow(non_snake_case)]
+impl<T: AccessWindow, U: AccessNodeContext> IRangeValueProvider_Impl
+    for WindowsProvider_Impl<T, U>
+{
+    fn SetValue(&self, value: f64) -> windows_core::Result<()> {
+        let tree = self.enabled_action_target()?;
+        let range = self.range_value()?;
+        if range.read_only {
+            return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                UIA_E_INVALIDOPERATION as i32,
+            )));
+        }
+        if !value.is_finite() || !(range.minimum..=range.maximum).contains(&value) {
+            return Err(windows_core::Error::from_hresult(E_INVALIDARG));
+        }
+        // Let the control apply its step policy, publish the actual resulting
+        // value, and notify listeners through the regular input path.
+        tree.dispatch_access_event(self.node, AccessEvent::SetRangeValue(value))
+            .map_err(|_| element_not_available())
+    }
+
+    fn Value(&self) -> windows_core::Result<f64> {
+        Ok(self.range_value()?.value)
+    }
+
+    fn IsReadOnly(&self) -> windows_core::Result<BOOL> {
+        Ok(self.range_value()?.read_only.into())
+    }
+
+    fn Minimum(&self) -> windows_core::Result<f64> {
+        Ok(self.range_value()?.minimum)
+    }
+
+    fn Maximum(&self) -> windows_core::Result<f64> {
+        Ok(self.range_value()?.maximum)
+    }
+
+    fn SmallChange(&self) -> windows_core::Result<f64> {
+        Ok(self.range_value()?.small_change)
+    }
+
+    fn LargeChange(&self) -> windows_core::Result<f64> {
+        Ok(self.range_value()?.large_change)
     }
 }
 
@@ -912,7 +1282,8 @@ where
             }
             _ => None,
         })
-        .find(|node| !access_tree.is_hidden(*node)) else {
+        .find_map(|node| access_tree.navigation_target(node))
+        .filter(|&node| node != self.node) else {
             return Err(windows_core::Error::empty());
         };
 
@@ -1014,14 +1385,38 @@ where
         // that it has the focus. If you prefer that UI Automation not focus the parent window,
         // set ProviderOptions_ProviderOwnsSetFocus in IRawElementProviderSimple::ProviderOptions
         // for the fragment root.
-        let access_tree = self.access_tree()?;
-        let Some(root) = access_tree.get_node_root(self.node) else {
-            return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
-                UIA_E_ELEMENTNOTAVAILABLE as i32,
-            )));
-        };
+        let tree = self.enabled_action_target()?;
+        let root = tree
+            .get_node_root(self.node)
+            .ok_or_else(element_not_available)?;
+        let node = tree.get_node(self.node).ok_or_else(element_not_available)?;
+        let id = node.id();
+        let request_keyboard_focus = node.role() != Role::Window && node.is_keyboard_focusable();
+        drop(node);
+        if self.platform.focus_request.get() == Some(id) {
+            return Ok(());
+        }
 
-        access_tree.set_focus(root, Some(self.node));
+        let previous = tree.get_focus(root);
+        if request_keyboard_focus {
+            // Issho tracks accessibility focus. The toolkit must also route
+            // keyboard input to the widget that received this request.
+            let outer = self.platform.focus_request.replace(Some(id));
+            let result = tree.dispatch_access_event(self.node, AccessEvent::Focus);
+            self.platform.focus_request.set(outer);
+            result.map_err(|_| element_not_available())?;
+
+            // A synchronous handler can remove, hide, move or disable the
+            // target, or redirect focus to a different widget.
+            self.enabled_action_target()?;
+            if tree.get_node_root(self.node) != Some(root) {
+                return Err(element_not_available());
+            }
+        }
+        if tree.get_focus(root) == previous {
+            // Preserve retained focus for clients without a focus handler.
+            tree.set_focus(root, Some(self.node));
+        }
         Ok(())
     }
 
@@ -1075,7 +1470,10 @@ where
         };
         let origin = client_origin(root_window_handle(&access_tree, root)?)?;
         let (x, y) = window_point(x, y, origin);
-        let Some(node) = access_tree.element_from_point(root, x, y) else {
+        let Some(node) = access_tree
+            .element_from_point(root, x, y)
+            .and_then(|hit| access_tree.navigation_target(hit))
+        else {
             return Err(windows_core::Error::empty());
         };
 
@@ -1097,10 +1495,7 @@ where
                 UIA_E_ELEMENTNOTAVAILABLE as i32,
             )));
         };
-        let Some(focus) = access_tree
-            .get_focus(root)
-            .filter(|focus| !access_tree.is_hidden(*focus))
-        else {
+        let Some(focus) = uia_focus(&access_tree, root) else {
             return Err(windows_core::Error::empty());
         };
 
@@ -1368,7 +1763,34 @@ where
 
     #[allow(non_snake_case)]
     fn GetText(&self, maxlength: i32) -> windows_core::Result<BSTR> {
-        Ok(BSTR::from("Hello"))
+        let tree = self.access_tree()?;
+        let node = tree.get_node(self.node).ok_or_else(element_not_available)?;
+        if node.role() != Role::Label {
+            return Err(pattern_not_supported());
+        }
+        // The static text provider exposes the whole document. Older clients
+        // supplied its text as the value or label.
+        let text = if !node.text_content().is_empty() {
+            node.text_content()
+        } else if !node.value().is_empty() {
+            node.value()
+        } else {
+            node.label()
+        };
+        if maxlength < -1 {
+            return Err(windows_core::Error::from_hresult(E_INVALIDARG));
+        }
+        // -1 means unbounded. A BSTR length counts UTF-16 code units.
+        if maxlength >= 0 {
+            let mut remaining = maxlength as usize;
+            for (index, character) in text.char_indices() {
+                if character.len_utf16() > remaining {
+                    return Ok(BSTR::from(&text[..index]));
+                }
+                remaining -= character.len_utf16();
+            }
+        }
+        Ok(BSTR::from(text))
     }
 
     #[allow(non_snake_case)]
@@ -1428,6 +1850,97 @@ where
     }
 }
 
+impl<T: AccessWindow, U: AccessNodeContext> WindowsProvider<T, U> {
+    fn calendar_grid(&self) -> windows_core::Result<CalendarGrid> {
+        let tree = self.access_tree()?;
+        let calendar = calendar_for(&tree, self.node).ok_or_else(element_not_available)?;
+        CalendarGrid::read(&tree, calendar).ok_or_else(element_not_available)
+    }
+
+    fn cell_position(&self) -> windows_core::Result<(i32, i32, Option<AccessKey>)> {
+        let grid = self.calendar_grid()?;
+        let (row, col) = grid.position(self.node).ok_or_else(element_not_available)?;
+        Ok((row as i32, col as i32, grid.headers.get(col).copied()))
+    }
+}
+
+#[allow(non_snake_case)]
+impl<T: AccessWindow, U: AccessNodeContext> IGridProvider_Impl for WindowsProvider_Impl<T, U> {
+    fn GetItem(&self, row: i32, column: i32) -> windows_core::Result<IRawElementProviderSimple> {
+        let grid = self.calendar_grid()?;
+        let cell = grid
+            .rows
+            .get(row as usize)
+            .and_then(|cells| cells.get(column as usize))
+            .ok_or_else(|| windows_core::Error::from_hresult(E_INVALIDARG))?;
+        Ok(self.provider_for(*cell))
+    }
+
+    fn RowCount(&self) -> windows_core::Result<i32> {
+        Ok(self.calendar_grid()?.rows.len() as i32)
+    }
+
+    fn ColumnCount(&self) -> windows_core::Result<i32> {
+        Ok(self.calendar_grid()?.column_count() as i32)
+    }
+}
+
+#[allow(non_snake_case)]
+impl<T: AccessWindow, U: AccessNodeContext> ITableProvider_Impl for WindowsProvider_Impl<T, U> {
+    fn GetRowHeaders(&self) -> windows_core::Result<*mut SAFEARRAY> {
+        self.access_tree()?;
+        self.provider_array(&[])
+    }
+
+    fn GetColumnHeaders(&self) -> windows_core::Result<*mut SAFEARRAY> {
+        self.provider_array(&self.calendar_grid()?.headers)
+    }
+
+    fn RowOrColumnMajor(&self) -> windows_core::Result<RowOrColumnMajor> {
+        self.access_tree()?;
+        Ok(RowOrColumnMajor_RowMajor)
+    }
+}
+
+#[allow(non_snake_case)]
+impl<T: AccessWindow, U: AccessNodeContext> IGridItemProvider_Impl for WindowsProvider_Impl<T, U> {
+    fn Row(&self) -> windows_core::Result<i32> {
+        Ok(self.cell_position()?.0)
+    }
+
+    fn Column(&self) -> windows_core::Result<i32> {
+        Ok(self.cell_position()?.1)
+    }
+
+    fn RowSpan(&self) -> windows_core::Result<i32> {
+        self.access_tree()?;
+        Ok(1)
+    }
+
+    fn ColumnSpan(&self) -> windows_core::Result<i32> {
+        self.access_tree()?;
+        Ok(1)
+    }
+
+    fn ContainingGrid(&self) -> windows_core::Result<IRawElementProviderSimple> {
+        let tree = self.access_tree()?;
+        let calendar = calendar_for(&tree, self.node).ok_or_else(element_not_available)?;
+        Ok(self.provider_for(calendar))
+    }
+}
+
+#[allow(non_snake_case)]
+impl<T: AccessWindow, U: AccessNodeContext> ITableItemProvider_Impl for WindowsProvider_Impl<T, U> {
+    fn GetRowHeaderItems(&self) -> windows_core::Result<*mut SAFEARRAY> {
+        self.access_tree()?;
+        self.provider_array(&[])
+    }
+
+    fn GetColumnHeaderItems(&self) -> windows_core::Result<*mut SAFEARRAY> {
+        self.provider_array(self.cell_position()?.2.as_slice())
+    }
+}
+
 // Exposes methods and properties to support UI Automation client access to controls that act as containers
 // for a collection of individual, selectable child items. The children of this control must
 // implement ISelectionItemProvider.
@@ -1442,34 +1955,7 @@ where
         // A default empty array is returned by UIAutoCore.dll when the provider doesn't supply a value.
         let access_tree = self.access_tree()?;
         let selected_items = selected_items_in_group(&access_tree, self.node)?;
-
-        let child_count = i32::try_from(selected_items.len())
-            .map_err(|_| windows_core::Error::from_hresult(E_OUTOFMEMORY))?;
-        let array = unsafe { SafeArrayCreateVector(VT_UNKNOWN, 0, child_count as u32) };
-        if array.is_null() {
-            return Err(windows_core::Error::from_hresult(E_OUTOFMEMORY));
-        }
-
-        for (index, child) in selected_items.iter().enumerate() {
-            let provider: IRawElementProviderSimple = WindowsProvider {
-                platform: self.platform.clone(),
-                access_tree: self.access_tree.clone(),
-                node: *child,
-                text_range: None,
-            }
-            .into();
-            let index = index as i32;
-
-            // SAFETY: `array` is a VT_UNKNOWN SAFEARRAY with `child_count` elements,
-            // `index` is in bounds, and `provider` is a valid COM interface pointer.
-            // VT_UNKNOWN elements take the interface pointer directly and AddRef it.
-            if let Err(error) = unsafe { SafeArrayPutElement(array, &index, provider.as_raw()) } {
-                let _ = unsafe { SafeArrayDestroy(array) };
-                return Err(error);
-            }
-        }
-
-        Ok(array)
+        self.provider_array(&selected_items)
     }
 
     /// Gets a value that specifies whether the UI Automation provider allows more than one child element to be selected concurrently.
@@ -1482,7 +1968,7 @@ where
             .get_node(self.node)
             .ok_or_else(element_not_available)?;
         let Some(SelectionData::SelectionGroup(selection_group)) = node.selection_data() else {
-            return Err(selection_not_supported());
+            return Err(pattern_not_supported());
         };
 
         Ok(selection_group.multiple_selectable.into())
@@ -1499,7 +1985,7 @@ where
             .get_node(self.node)
             .ok_or_else(element_not_available)?;
         let Some(SelectionData::SelectionGroup(selection_group)) = node.selection_data() else {
-            return Err(selection_not_supported());
+            return Err(pattern_not_supported());
         };
 
         Ok(selection_group.is_mandatory.into())
@@ -1551,7 +2037,7 @@ where
             .ok_or_else(element_not_available)?;
         let Some(SelectionData::SelectionGroupItem(selection_group_item)) = node.selection_data()
         else {
-            return Err(selection_not_supported());
+            return Err(pattern_not_supported());
         };
 
         Ok(selection_group_item.is_selected.into())
@@ -1563,13 +2049,7 @@ where
         let access_tree = self.access_tree()?;
         let selection_group = find_selection_group(&access_tree, self.node)?;
 
-        Ok(WindowsProvider {
-            platform: self.platform.clone(),
-            access_tree: self.access_tree.clone(),
-            node: selection_group,
-            text_range: None,
-        }
-        .into())
+        Ok(self.provider_for(selection_group))
     }
 }
 
@@ -1589,7 +2069,7 @@ where
         //   * It is not possible or practical to wait until the action is complete.
         //   * The action requires user interaction.
         //   * The action is time-consuming and will cause the calling client to block for a significant length of time.
-        let access_tree = self.access_tree()?;
+        let access_tree = self.enabled_action_target()?;
         access_tree
             .dispatch_access_event(self.node, AccessEvent::Invoke)
             .map_err(|_| element_not_available())?;
@@ -1799,20 +2279,13 @@ where
         let node = access_tree
             .get_node(self.node)
             .ok_or_else(element_not_available)?;
-        Ok(match node.expanded() {
-            NodeExpandCollapseState::Collapsed => ExpandCollapseState_Collapsed,
-            NodeExpandCollapseState::Expanded => ExpandCollapseState_Expanded,
-            NodeExpandCollapseState::PartiallyExpanded => ExpandCollapseState_PartiallyExpanded,
-            NodeExpandCollapseState::LeafNode => ExpandCollapseState_LeafNode,
-        })
+        Ok(uia_expansion(node.expanded()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     extern crate std;
-
-    use core::cell::Cell;
 
     use super::*;
     use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
@@ -1854,10 +2327,7 @@ mod tests {
         node: AccessKey,
     ) -> ISelectionProvider {
         WindowsProvider {
-            platform: Rc::new(WindowsPlatformState {
-                id: 1,
-                com_apartment: OnceCell::new(),
-            }),
+            platform: WindowsPlatform::new().state,
             access_tree: tree.downgrade(),
             node,
             text_range: None,
@@ -2006,10 +2476,7 @@ mod tests {
             }
         });
         let provider: IRawElementProviderSimple = WindowsProvider {
-            platform: Rc::new(WindowsPlatformState {
-                id: 1,
-                com_apartment: OnceCell::new(),
-            }),
+            platform: WindowsPlatform::new().state,
             access_tree: tree.downgrade(),
             node,
             text_range: None,
@@ -2041,10 +2508,7 @@ mod tests {
             }
         });
         let provider: IRawElementProviderSimple = WindowsProvider {
-            platform: Rc::new(WindowsPlatformState {
-                id: 1,
-                com_apartment: OnceCell::new(),
-            }),
+            platform: WindowsPlatform::new().state,
             access_tree: tree.downgrade(),
             node,
             text_range: None,
@@ -2071,10 +2535,7 @@ mod tests {
             )));
             let node = tree.insert_node(node, None);
             let provider: ISelectionProvider = WindowsProvider {
-                platform: Rc::new(WindowsPlatformState {
-                    id: 1,
-                    com_apartment: OnceCell::new(),
-                }),
+                platform: WindowsPlatform::new().state,
                 access_tree: tree.downgrade(),
                 node,
                 text_range: None,
@@ -2094,10 +2555,7 @@ mod tests {
         let tree = AccessTree::<TestWindow, ()>::new();
         let node = tree.insert_node(crate::AccessNode::new(), None);
         let provider: ISelectionProvider = WindowsProvider {
-            platform: Rc::new(WindowsPlatformState {
-                id: 1,
-                com_apartment: OnceCell::new(),
-            }),
+            platform: WindowsPlatform::new().state,
             access_tree: tree.downgrade(),
             node,
             text_range: None,
@@ -2236,10 +2694,7 @@ mod tests {
                 }
             });
             let provider: ISelectionItemProvider = WindowsProvider {
-                platform: Rc::new(WindowsPlatformState {
-                    id: 1,
-                    com_apartment: OnceCell::new(),
-                }),
+                platform: WindowsPlatform::new().state,
                 access_tree: tree.downgrade(),
                 node,
                 text_range: None,
@@ -2296,10 +2751,7 @@ mod tests {
             node.set_text_supported_text_selection(selection);
             let node = tree.insert_node(node, None);
             let provider: IRawElementProviderSimple = WindowsProvider {
-                platform: Rc::new(WindowsPlatformState {
-                    id: 1,
-                    com_apartment: OnceCell::new(),
-                }),
+                platform: WindowsPlatform::new().state,
                 access_tree: tree.downgrade(),
                 node,
                 text_range: None,
@@ -2318,10 +2770,7 @@ mod tests {
         let tree = AccessTree::<TestWindow, ()>::new();
         let node = tree.insert_node(crate::AccessNode::new(), None);
         let range: ITextRangeProvider = WindowsProvider {
-            platform: Rc::new(WindowsPlatformState {
-                id: 1,
-                com_apartment: OnceCell::new(),
-            }),
+            platform: WindowsPlatform::new().state,
             access_tree: tree.downgrade(),
             node,
             text_range: None,
@@ -2337,10 +2786,7 @@ mod tests {
     fn subclass_data_and_providers_do_not_retain_the_tree() {
         let tree = AccessTree::<TestWindow, ()>::new();
         let root = tree.insert_node(crate::AccessNode::new(), None);
-        let platform = Rc::new(WindowsPlatformState {
-            id: 1,
-            com_apartment: OnceCell::new(),
-        });
+        let platform = WindowsPlatform::new().state;
         let subclass_data = SubclassData {
             platform: platform.clone(),
             access_tree: tree.downgrade(),

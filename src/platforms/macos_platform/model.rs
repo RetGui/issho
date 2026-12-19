@@ -1,33 +1,37 @@
 use crate::{
-    AccessEvent, AccessKey, Role, ScrollAmount, ScrollData, ScrollEvent, SupportedTextSelection,
+    AccessEvent, AccessKey, RangeValue, Role, ScrollAmount, ScrollData, ScrollEvent,
+    SupportedTextSelection,
 };
 
 pub(super) struct NodeState {
     pub(super) id: u64,
     pub(super) role: Role,
+    pub(super) heading_level: u8,
+    pub(super) expanded: Option<bool>,
     pub(super) enabled: bool,
+    pub(super) keyboard_focusable: bool,
     pub(super) selected: Option<bool>,
     pub(super) selection_group: Option<crate::SelectionGroup>,
     pub(super) checked: bool,
+    pub(super) range_value: Option<RangeValue>,
+    pub(super) has_value_text: bool,
     pub(super) text_selection: SupportedTextSelection,
     pub(super) scroll: ScrollData,
 }
 
-pub(super) fn is_leaf_control(role: Role, scroll: ScrollData) -> bool {
-    !matches!(scroll, ScrollData::ScrollContainer(_))
-        && matches!(
-            role,
-            Role::Button
-                | Role::CheckBox
-                | Role::RadioButton
-                | Role::Tab
-                | Role::Label
-                | Role::Link
-                | Role::Image
-                | Role::Slider
-                | Role::ProgressBar
-                | Role::ScrollBar
-        )
+impl NodeState {
+    pub(super) fn writable_range(&self) -> Option<RangeValue> {
+        self.range_value
+            .filter(|range| self.enabled && !range.read_only && range.minimum < range.maximum)
+    }
+
+    pub(super) fn set_range_event(&self, value: f64) -> Option<AccessEvent> {
+        let range = self.writable_range()?;
+        (value.is_finite()
+            && (range.minimum..=range.maximum).contains(&value)
+            && value != range.value)
+            .then_some(AccessEvent::SetRangeValue(value))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
