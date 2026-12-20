@@ -1015,7 +1015,7 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTreeInternal<T, U> {
             target_os = "windows" => Box::new(crate::platforms::WindowsPlatform::new()),
             target_os = "macos" => Box::new(crate::platforms::MacOsPlatform::new()),
             target_family = "wasm" => Box::new(BlankPlatform::new()),
-            target_os = "linux" => Box::new(BlankPlatform::new()),
+            target_os = "linux" => Box::new(crate::platforms::LinuxPlatform::new()),
             _ => Box::new(BlankPlatform::new()),
         };
         self.set_platform(platform)

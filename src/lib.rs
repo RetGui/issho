@@ -2,6 +2,8 @@
 
 #![no_std]
 extern crate alloc;
+#[cfg(target_os = "linux")]
+extern crate std;
 
 mod access_node;
 mod access_property;
