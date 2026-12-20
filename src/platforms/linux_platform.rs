@@ -1,9 +1,9 @@
 //! Linux AT-SPI backend for the retained accessibility tree.
-use alloc::{string::String, sync::Arc, vec::Vec};
-use core::cell::Cell;
+use alloc::{rc::Rc, string::String, sync::Arc, vec::Vec};
+
 use std::{env, format, thread, time::Duration};
 
-use atspi_common::{ObjectRef, ObjectRefOwned, Role};
+use atspi_common::{Interface, InterfaceSet, ObjectRef, ObjectRefOwned, Role, State, StateSet};
 use slotmap::Key;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout};
@@ -11,8 +11,22 @@ use zbus::export::ordered_stream::OrderedStreamExt;
 use zbus::zvariant::ObjectPath;
 use zbus::{Connection, Proxy, connection::Builder};
 
+mod actions;
+mod component;
+mod dispatch;
+mod events;
 mod interfaces;
+mod model;
+mod object;
+mod selection;
+mod table;
+mod text;
+
+pub use dispatch::LinuxEventLoop;
+use dispatch::{Dispatcher, UiState};
 use interfaces::{Accessible, Application, Cache};
+use model::Snapshot;
+pub use text::{LinuxTextCluster, LinuxTextLayout};
 
 use super::AccessPlatform;
 use crate::{
@@ -29,28 +43,8 @@ const BUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Linux AT-SPI backend. Discovery starts with the first visible window.
 #[derive(Default)]
 pub(crate) struct LinuxPlatform {
-    // Keep only the latest tree, including when the bus is unavailable.
-    snapshot: watch::Sender<Arc<Snapshot>>,
-    // Dropping this sender also interrupts a pending D-Bus handshake or Embed.
-    shutdown: Cell<Option<oneshot::Sender<()>>>,
-}
-
-#[derive(Default, PartialEq)]
-struct Snapshot {
-    // Hidden roots stay registered so showing them restores their subtrees.
-    roots: Vec<AccessKey>,
-    nodes: Vec<Node>,
-}
-
-#[derive(PartialEq)]
-struct Node {
-    key: AccessKey,
-    // Index in the parent-first list, or None for a top-level window.
-    parent: Option<usize>,
-    role: Role,
-    name: String,
-    description: String,
-    enabled: bool,
+    state: Rc<UiState>,
+    dispatcher: Option<Dispatcher>,
 }
 
 // D-Bus strings cannot contain embedded NULs.
@@ -59,120 +53,23 @@ fn bus_text(mut text: String) -> String {
     text
 }
 
-fn atspi_role(role: crate::Role, named: bool) -> Role {
-    use crate::Role as R;
-
-    match role {
-        R::Window => Role::Frame,
-        R::GenericContainer => Role::Panel,
-        R::Group | R::RadioGroup => Role::Grouping,
-        R::Region if !named => Role::Section,
-        R::Navigation | R::Main | R::Region => Role::Landmark,
-        R::Status => Role::StatusBar,
-        R::Button => Role::Button,
-        R::CheckBox => Role::CheckBox,
-        R::ComboBox => Role::ComboBox,
-        R::Label => Role::Label,
-        R::Heading => Role::Heading,
-        R::Link => Role::Link,
-        R::Image => Role::Image,
-        R::TextInput => Role::Entry,
-        R::TextArea => Role::Text,
-        R::Calendar => Role::Calendar,
-        R::Row => Role::TableRow,
-        R::ColumnHeader => Role::TableColumnHeader,
-        R::GridCell => Role::TableCell,
-        R::List => Role::List,
-        R::ListItem | R::Option => Role::ListItem,
-        R::ListBox => Role::ListBox,
-        R::Menu => Role::Menu,
-        R::MenuItem => Role::MenuItem,
-        R::ProgressBar => Role::ProgressBar,
-        R::RadioButton => Role::RadioButton,
-        R::ScrollBar => Role::ScrollBar,
-        R::Slider => Role::Slider,
-        R::TabList => Role::PageTabList,
-        R::Tab => Role::PageTab,
-        R::ToolBar => Role::ToolBar,
-        R::Tree => Role::Tree,
-        R::TreeItem => Role::TreeItem,
-        R::Separator => Role::Separator,
-    }
-}
-
-impl Snapshot {
-    fn read<T: AccessWindow, U: AccessNodeContext>(
-        tree: &AccessTree<T, U>,
-        mut roots: Vec<AccessKey>,
-    ) -> Self {
-        // Root removal has no callback. Recheck registrations on the next update.
-        roots.retain(|&key| {
-            tree.get_node(key).is_some_and(|node| node.parent.is_none())
-                && tree.get_root_window(key).is_some()
-        });
-        let mut nodes = Vec::new();
-        let mut pending: Vec<_> = roots.iter().rev().map(|&key| (key, None)).collect();
-        while let Some((key, parent)) = pending.pop() {
-            let Some(node) = tree.get_node(key) else {
-                continue;
-            };
-            // Windows Navigate skips hidden siblings and stops at controls
-            // whose children only contribute to their accessible name.
-            if node.hidden() {
-                continue;
-            }
-            if !tree.has_presentational_children(key) {
-                let index = nodes.len();
-                pending.extend(
-                    node.children
-                        .iter()
-                        .rev()
-                        .map(|&child| (child, Some(index))),
-                );
-            }
-            let name = bus_text(tree.accessible_name(key).unwrap_or_default());
-            nodes.push(Node {
-                key,
-                parent,
-                role: if parent.is_none() {
-                    Role::Frame
-                } else {
-                    atspi_role(node.role(), !name.is_empty())
-                },
-                name,
-                description: bus_text(node.description().into()),
-                enabled: node.enabled(),
-            });
-        }
-        Self { roots, nodes }
-    }
-}
-
 impl LinuxPlatform {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    fn sync_tree<T: AccessWindow, U: AccessNodeContext>(
-        &self,
-        tree: &AccessTree<T, U>,
-        register: Option<AccessKey>,
-    ) {
-        let mut roots = self.snapshot.borrow().roots.clone();
-        if let Some(key) = register
-            && !roots.contains(&key)
-        {
-            roots.push(key);
-        }
-        let next = Snapshot::read(tree, roots);
-        if self.snapshot.borrow().as_ref() != &next {
-            self.snapshot.send_replace(Arc::new(next));
+    fn sync_tree<T: AccessWindow, U: AccessNodeContext>(&self, tree: &AccessTree<T, U>) {
+        // Hosts with an event loop publish once at the end of the UI turn.
+        // Other hosts keep the immediate update behavior of set_native_platform.
+        if self.dispatcher.is_none() {
+            self.state.refresh(tree, None, None);
         }
     }
 
     fn start(&self, toolkit: String) -> Result<(), ()> {
         let (stop, stopped) = oneshot::channel();
-        let updates = self.snapshot.subscribe();
+        let updates = self.state.snapshot.subscribe();
+        let dispatcher = self.dispatcher.clone();
         thread::Builder::new()
             .name("issho-atspi".into())
             .spawn(move || {
@@ -193,14 +90,14 @@ impl LinuxPlatform {
                 runtime.block_on(async {
                     tokio::select! {
                         _ = stopped => {}
-                        _ = run(&toolkit, updates) => {}
+                        _ = run(&toolkit, updates, dispatcher) => {}
                     }
                 });
                 // zbus may still be connecting a socket in Tokio's blocking pool.
                 runtime.shutdown_background();
             })
             .map_err(|error| log::debug!("Could not start AT-SPI worker: {error}"))?;
-        self.shutdown.set(Some(stop));
+        self.state.shutdown.set(Some(stop));
         Ok(())
     }
 }
@@ -211,26 +108,48 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for LinuxPlatfo
     }
 
     fn register_window(&self, window: T, tree: &AccessTree<T, U>) -> Result<(), ()> {
+        if self.dispatcher.as_ref().is_some_and(Dispatcher::is_closed) {
+            return Err(());
+        }
         let key = tree.get_window_root(&window).ok_or(())?;
-        if self.snapshot.is_closed() {
+        if self.state.snapshot.is_closed() {
             self.start(bus_text(tree.framework_name()))?;
         }
-        self.sync_tree(tree, Some(key));
+        // A window may have received focus before registration.
+        if !self.state.roots.borrow().contains(&key) {
+            self.state.roots.borrow_mut().push(key);
+            if tree.get_focus(key).is_some() {
+                self.state.active_root.set(Some(key));
+            }
+        }
+        self.sync_tree(tree);
         Ok(())
     }
 
     fn children_changed(&self, _: AccessKey, tree: &AccessTree<T, U>) -> Result<(), ()> {
-        self.sync_tree(tree, None);
+        self.sync_tree(tree);
         Ok(())
     }
 
-    fn focus_changed(&self, _: AccessKey, tree: &AccessTree<T, U>) -> Result<(), ()> {
-        self.sync_tree(tree, None);
+    fn focus_changed(&self, node: AccessKey, tree: &AccessTree<T, U>) -> Result<(), ()> {
+        let root = tree.get_node_root(node).ok_or(())?;
+        if self.state.roots.borrow().contains(&root) {
+            self.state.active_root.set(Some(root));
+            self.sync_tree(tree);
+        }
+        Ok(())
+    }
+
+    fn focus_cleared(&self, root: AccessKey, tree: &AccessTree<T, U>) -> Result<(), ()> {
+        if self.state.active_root.get() == Some(root) {
+            self.state.active_root.set(None);
+            self.sync_tree(tree);
+        }
         Ok(())
     }
 
     fn wants_name_changes(&self) -> bool {
-        !self.snapshot.borrow().roots.is_empty()
+        self.dispatcher.is_none() && !self.state.roots.borrow().is_empty()
     }
 
     fn property_changed(
@@ -242,12 +161,16 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for LinuxPlatfo
         tree: &AccessTree<T, U>,
     ) -> Result<(), ()> {
         // A replacement can also change a node's role or presentation.
-        self.sync_tree(tree, None);
+        self.sync_tree(tree);
         Ok(())
     }
 }
 
-async fn run(toolkit: &str, mut updates: watch::Receiver<Arc<Snapshot>>) {
+async fn run(
+    toolkit: &str,
+    mut updates: watch::Receiver<Arc<Snapshot>>,
+    dispatcher: Option<Dispatcher>,
+) {
     let mut retry = RETRY_MIN;
     loop {
         // Do not keep trying to launch a missing bus for a tree with no windows.
@@ -258,7 +181,7 @@ async fn run(toolkit: &str, mut updates: watch::Receiver<Arc<Snapshot>>) {
         {
             return;
         }
-        match serve(toolkit, &mut updates).await {
+        match serve(toolkit, &mut updates, dispatcher.clone()).await {
             Ok(()) => retry = RETRY_MIN,
             Err(error) => log::debug!("AT-SPI unavailable: {error}"),
         }
@@ -273,7 +196,7 @@ async fn timed<T>(operation: impl Future<Output = zbus::Result<T>>) -> zbus::Res
         .map_err(|_| zbus::Error::Failure("AT-SPI request timed out".into()))?
 }
 
-async fn connect() -> zbus::Result<Connection> {
+async fn connect(dispatcher: Option<Dispatcher>) -> zbus::Result<Connection> {
     let address = match env::var("AT_SPI_BUS_ADDRESS") {
         Ok(address) if !address.is_empty() => address,
         _ => {
@@ -295,14 +218,18 @@ async fn connect() -> zbus::Result<Connection> {
         .internal_executor(false)
         // Starting the object server during build ensures the registry's
         // first callback has a listener before we call Embed.
-        .serve_at(Cache::PATH, Cache::default())?
+        .serve_at(Cache::PATH, Cache::new(dispatcher))?
         .method_timeout(BUS_TIMEOUT)
         .build()
         .await
 }
 
-async fn serve(toolkit: &str, updates: &mut watch::Receiver<Arc<Snapshot>>) -> zbus::Result<()> {
-    let connection = timed(connect()).await?;
+async fn serve(
+    toolkit: &str,
+    updates: &mut watch::Receiver<Arc<Snapshot>>,
+    dispatcher: Option<Dispatcher>,
+) -> zbus::Result<()> {
+    let connection = timed(connect(dispatcher)).await?;
     // Subscribe before Embed so a registry restart during registration cannot
     // strand the application on a live bus with a stale desktop parent.
     let registry = Proxy::new(&connection, REGISTRY, ROOT, SOCKET).await?;
@@ -326,8 +253,10 @@ async fn serve(toolkit: &str, updates: &mut watch::Receiver<Arc<Snapshot>>) -> z
     let mut application = Accessible {
         name,
         description: String::new(),
-        enabled: true,
+        states: StateSet::new(State::Visible | State::Showing | State::Enabled | State::Sensitive),
         role: Role::Application,
+        interfaces: InterfaceSet::new(Interface::Accessible | Interface::Application),
+        provider: None,
         app: app.clone(),
         parent: ObjectRefOwned::default(),
         index: -1,
@@ -418,8 +347,10 @@ async fn publish_tree(
         let child = Accessible {
             name: node.name.clone(),
             description: node.description.clone(),
-            enabled: node.enabled,
+            states: node.states,
             role: node.role,
+            interfaces: node.interfaces(),
+            provider: None,
             app: application.app.clone(),
             parent: parent.clone(),
             index,
@@ -427,7 +358,7 @@ async fn publish_tree(
         };
         objects.push((object, child));
     }
-    Cache::publish(connection.object_server(), objects).await
+    Cache::publish(connection.object_server(), objects, snapshot).await
 }
 
 #[cfg(test)]
@@ -447,7 +378,7 @@ mod tests {
 
     fn test_tree() -> (Tree, watch::Receiver<Arc<Snapshot>>) {
         let platform = LinuxPlatform::new();
-        let updates = platform.snapshot.subscribe();
+        let updates = platform.state.snapshot.subscribe();
         let tree = Tree::new();
         tree.set_platform(Box::new(platform)).unwrap();
         (tree, updates)
@@ -519,8 +450,33 @@ mod tests {
         tree.set_expanded(combo, Expanded);
         assert_eq!(updates.borrow().nodes[2].key, option);
         assert_eq!(updates.borrow().nodes[2].parent, Some(1));
+        tree.set_focus(root, Some(option));
+        assert!(updates.borrow().nodes[2].states.contains(State::Focused));
         tree.set_expanded(combo, Collapsed);
         assert_eq!(updates.borrow().nodes.len(), 2);
+        assert!(updates.borrow().nodes[1].states.contains(State::Focused));
+    }
+
+    #[test]
+    fn radio_state_tracks_selection_even_when_checked_disagrees() {
+        use crate::{SelectionData, SelectionGroupItem};
+        let (tree, updates) = test_tree();
+        let root = tree.insert_node(AccessNode::new(), None);
+        for is_selected in [false, true] {
+            let mut radio = AccessNode::new();
+            radio.set_role(crate::Role::RadioButton);
+            radio.set_checked(!is_selected);
+            radio.set_selection_data(Some(SelectionData::SelectionGroupItem(
+                SelectionGroupItem { is_selected },
+            )));
+            tree.insert_node(radio, Some(root));
+        }
+        tree.set_root_window(root, test_window(1));
+        tree.register_window(test_window(1));
+        for (radio, selected) in updates.borrow().nodes[1..].iter().zip([false, true]) {
+            assert_eq!(radio.states.contains(State::Selected), selected);
+            assert_eq!(radio.states.contains(State::Checked), selected);
+        }
     }
 
     #[test]
@@ -577,7 +533,7 @@ mod tests {
             assert_eq!(snapshot.nodes[0].key, root);
             assert_eq!(snapshot.nodes[0].name, "Counter");
             assert_eq!(snapshot.nodes[0].description, "Counts clicks");
-            assert!(!snapshot.nodes[0].enabled);
+            assert!(!snapshot.nodes[0].states.contains(State::Enabled));
         }
         tree.register_window(window);
         let child = tree.insert_node(AccessNode::new(), Some(root));
@@ -612,7 +568,7 @@ mod tests {
             let snapshot = updates.borrow_and_update();
             assert_eq!(snapshot.nodes[0].name, "Updated");
             assert_eq!(snapshot.nodes[0].description, "New description");
-            assert!(snapshot.nodes[0].enabled);
+            assert!(snapshot.nodes[0].states.contains(State::Enabled));
         }
         tree.set_labelled_by(root, &[]);
         assert_eq!(updates.borrow_and_update().nodes[0].name, "");

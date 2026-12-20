@@ -132,6 +132,8 @@ enum CounterElementId {
 }
 
 struct App {
+    #[cfg(target_os = "linux")]
+    accessibility: Option<issho::platforms::LinuxEventLoop<Rc<dyn Window>, CounterElementId>>,
     window: Option<Rc<dyn Window>>,
     renderer: Option<VelloRenderer>,
     access_tree: AccessTree<Rc<dyn Window>, CounterElementId>,
@@ -144,6 +146,19 @@ impl ApplicationHandler for App {
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         if self.window.is_some() {
             return;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let proxy = event_loop.create_proxy();
+            let mut ui = issho::platforms::LinuxEventLoop::install(&self.access_tree, move || {
+                proxy.wake_up()
+            });
+            ui.set_window_activation_handler(|window| {
+                window.focus_window();
+                true
+            });
+            self.accessibility = Some(ui);
         }
 
         let attributes = WindowAttributes::default()
@@ -212,12 +227,25 @@ impl ApplicationHandler for App {
         self.nodes = Some(nodes);
         self.access_tree.set_root_window(root, window.clone());
         self.update_accessibility_bounds();
+        #[cfg(target_os = "linux")]
+        self.update_accessibility_origin();
+        #[cfg(target_os = "linux")]
+        if window.has_focus() {
+            self.access_tree.set_focus(root, Some(root));
+        }
         self.update_title();
         window.request_redraw();
 
         // The root must be associated with the window before the native
         // platform starts responding to accessibility queries for it.
         self.access_tree.register_window(window);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn about_to_wait(&mut self, _event_loop: &dyn ActiveEventLoop) {
+        if let Some(accessibility) = &mut self.accessibility {
+            accessibility.process_events();
+        }
     }
 
     fn window_event(
@@ -238,13 +266,15 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(focused) => {
                 if let Some(nodes) = self.nodes {
-                    if focused {
-                        self.access_tree.set_focus(nodes.root, Some(nodes.root));
-                    } else {
+                    if !focused {
                         self.access_tree.set_focus(nodes.root, None);
+                    } else if self.access_tree.get_focus(nodes.root).is_none() {
+                        self.access_tree.set_focus(nodes.root, Some(nodes.root));
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            WindowEvent::Moved(_) => self.update_accessibility_origin(),
             WindowEvent::SurfaceResized(_) => {
                 self.update_accessibility_bounds();
                 self.request_redraw();
@@ -267,6 +297,18 @@ impl ApplicationHandler for App {
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
                 match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::Tab) => {
+                        if let Some(nodes) = self.nodes {
+                            let next = if self.access_tree.get_focus(nodes.root)
+                                == Some(nodes.decrement)
+                            {
+                                nodes.increment
+                            } else {
+                                nodes.decrement
+                            };
+                            self.access_tree.set_focus(nodes.root, Some(next));
+                        }
+                    }
                     Key::Named(NamedKey::ArrowDown) => self.change_count(-1),
                     Key::Named(NamedKey::ArrowUp) => self.change_count(1),
                     Key::Named(NamedKey::Enter) | Key::Character(" ") => self.activate_focused(),
@@ -282,9 +324,12 @@ impl App {
     fn new() -> Self {
         let access_tree = AccessTree::new();
         access_tree.set_framework_name("Issho");
+        #[cfg(not(target_os = "linux"))]
         access_tree.set_native_platform();
 
         Self {
+            #[cfg(target_os = "linux")]
+            accessibility: None,
             window: None,
             renderer: None,
             access_tree,
@@ -358,6 +403,21 @@ impl App {
     fn update_title(&self) {
         if let Some(window) = &self.window {
             update_window_title(window.as_ref(), self.count.get());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn update_accessibility_origin(&mut self) {
+        if let (Some(accessibility), Some(window), Some(nodes)) =
+            (&mut self.accessibility, &self.window, self.nodes)
+            && let Ok(position) = window.outer_position()
+        {
+            let offset = window.surface_position();
+            accessibility.set_window_origin(
+                nodes.root,
+                position.x + offset.x,
+                position.y + offset.y,
+            );
         }
     }
 

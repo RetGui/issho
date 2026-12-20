@@ -516,8 +516,8 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
 
     /// Sets the focused node within `root`.
     ///
-    /// No notification is sent if the focus has not changed. Passing `None`
-    /// clears the focus without notifying the platform.
+    /// Passing `None` clears focus for this root. The platform is notified
+    /// only when focus changes.
     ///
     /// # Panics
     ///
@@ -529,9 +529,11 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessTree<T, U> {
         }
         self.internal.borrow_mut().set_focus(root, focus);
 
+        let platform = self.internal.borrow().platform.clone();
         if let Some(focus) = focus {
-            let platform = self.internal.borrow().platform.clone();
             let _ = platform.focus_changed(focus, self);
+        } else {
+            let _ = platform.focus_cleared(root, self);
         }
     }
 

@@ -53,6 +53,7 @@ windows = { version = "0.62.2", default-features = false, features = [
 windows-core = { version = "0.62.2", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+unicode-segmentation = "1.13"
 atspi-common = { version = "0.14", default-features = false }
 tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }

@@ -23,6 +23,11 @@ pub trait AccessPlatform<T: AccessWindow, U: AccessNodeContext> {
     /// Notify the native accessibility platform that focus moved to a node.
     fn focus_changed(&self, node: AccessKey, access_tree: &AccessTree<T, U>) -> Result<(), ()>;
 
+    /// Notify the platform that a window lost keyboard focus.
+    fn focus_cleared(&self, _root: AccessKey, _tree: &AccessTree<T, U>) -> Result<(), ()> {
+        Ok(())
+    }
+
     fn wants_name_changes(&self) -> bool {
         true
     }

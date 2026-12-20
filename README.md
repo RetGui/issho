@@ -8,7 +8,7 @@ A retained accessibility tree.
 |----------|---------|
 | Windows  | ✅      |
 | macOS    | ✅      |
-| Linux    | ❌      |
+| Linux    | ✅ AT-SPI |
 | Android  | ❌      |
 | iOS      | ❌      |
 | Web      | ❌      |

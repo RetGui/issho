@@ -4,7 +4,7 @@ use crate::{AccessKey, AccessNodeContext, AccessTree, AccessWindow, Role};
 
 type CalendarRow = SmallVec<[AccessKey; 7]>;
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct CalendarGrid {
     pub(crate) headers: CalendarRow,
     pub(crate) rows: SmallVec<[CalendarRow; 6]>,

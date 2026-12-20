@@ -644,6 +644,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "tokio",
+ "unicode-segmentation",
  "windows",
  "windows-core",
  "zbus",
