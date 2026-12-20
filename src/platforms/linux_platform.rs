@@ -1,5 +1,5 @@
 //! Linux AT-SPI backend for the retained accessibility tree.
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::cell::Cell;
 use std::{env, format, thread, time::Duration};
 
@@ -29,19 +29,28 @@ const BUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Linux AT-SPI backend. Discovery starts with the first visible window.
 #[derive(Default)]
 pub(crate) struct LinuxPlatform {
-    // Keep only the latest window list, including when the bus is unavailable.
-    windows: watch::Sender<Vec<Window>>,
+    // Keep only the latest tree, including when the bus is unavailable.
+    snapshot: watch::Sender<Arc<Snapshot>>,
     // Dropping this sender also interrupts a pending D-Bus handshake or Embed.
     shutdown: Cell<Option<oneshot::Sender<()>>>,
 }
 
-#[derive(Clone, PartialEq)]
-struct Window {
+#[derive(Default, PartialEq)]
+struct Snapshot {
+    // Hidden roots stay registered so showing them restores their subtrees.
+    roots: Vec<AccessKey>,
+    nodes: Vec<Node>,
+}
+
+#[derive(PartialEq)]
+struct Node {
     key: AccessKey,
+    // Index in the parent-first list, or None for a top-level window.
+    parent: Option<usize>,
+    role: Role,
     name: String,
     description: String,
     enabled: bool,
-    hidden: bool,
 }
 
 // D-Bus strings cannot contain embedded NULs.
@@ -50,22 +59,92 @@ fn bus_text(mut text: String) -> String {
     text
 }
 
-impl Window {
+fn atspi_role(role: crate::Role, named: bool) -> Role {
+    use crate::Role as R;
+
+    match role {
+        R::Window => Role::Frame,
+        R::GenericContainer => Role::Panel,
+        R::Group | R::RadioGroup => Role::Grouping,
+        R::Region if !named => Role::Section,
+        R::Navigation | R::Main | R::Region => Role::Landmark,
+        R::Status => Role::StatusBar,
+        R::Button => Role::Button,
+        R::CheckBox => Role::CheckBox,
+        R::ComboBox => Role::ComboBox,
+        R::Label => Role::Label,
+        R::Heading => Role::Heading,
+        R::Link => Role::Link,
+        R::Image => Role::Image,
+        R::TextInput => Role::Entry,
+        R::TextArea => Role::Text,
+        R::Calendar => Role::Calendar,
+        R::Row => Role::TableRow,
+        R::ColumnHeader => Role::TableColumnHeader,
+        R::GridCell => Role::TableCell,
+        R::List => Role::List,
+        R::ListItem | R::Option => Role::ListItem,
+        R::ListBox => Role::ListBox,
+        R::Menu => Role::Menu,
+        R::MenuItem => Role::MenuItem,
+        R::ProgressBar => Role::ProgressBar,
+        R::RadioButton => Role::RadioButton,
+        R::ScrollBar => Role::ScrollBar,
+        R::Slider => Role::Slider,
+        R::TabList => Role::PageTabList,
+        R::Tab => Role::PageTab,
+        R::ToolBar => Role::ToolBar,
+        R::Tree => Role::Tree,
+        R::TreeItem => Role::TreeItem,
+        R::Separator => Role::Separator,
+    }
+}
+
+impl Snapshot {
     fn read<T: AccessWindow, U: AccessNodeContext>(
         tree: &AccessTree<T, U>,
-        key: AccessKey,
-    ) -> Option<Self> {
-        let node = tree.get_node(key)?;
-        if node.parent.is_some() || tree.get_root_window(key).is_none() {
-            return None;
+        mut roots: Vec<AccessKey>,
+    ) -> Self {
+        // Root removal has no callback. Recheck registrations on the next update.
+        roots.retain(|&key| {
+            tree.get_node(key).is_some_and(|node| node.parent.is_none())
+                && tree.get_root_window(key).is_some()
+        });
+        let mut nodes = Vec::new();
+        let mut pending: Vec<_> = roots.iter().rev().map(|&key| (key, None)).collect();
+        while let Some((key, parent)) = pending.pop() {
+            let Some(node) = tree.get_node(key) else {
+                continue;
+            };
+            // Windows Navigate skips hidden siblings and stops at controls
+            // whose children only contribute to their accessible name.
+            if node.hidden() {
+                continue;
+            }
+            if !tree.has_presentational_children(key) {
+                let index = nodes.len();
+                pending.extend(
+                    node.children
+                        .iter()
+                        .rev()
+                        .map(|&child| (child, Some(index))),
+                );
+            }
+            let name = bus_text(tree.accessible_name(key).unwrap_or_default());
+            nodes.push(Node {
+                key,
+                parent,
+                role: if parent.is_none() {
+                    Role::Frame
+                } else {
+                    atspi_role(node.role(), !name.is_empty())
+                },
+                name,
+                description: bus_text(node.description().into()),
+                enabled: node.enabled(),
+            });
         }
-        Some(Self {
-            key,
-            name: bus_text(tree.accessible_name(key)?),
-            description: bus_text(node.description().into()),
-            enabled: node.enabled(),
-            hidden: tree.is_hidden(key),
-        })
+        Self { roots, nodes }
     }
 }
 
@@ -74,35 +153,26 @@ impl LinuxPlatform {
         Self::default()
     }
 
-    // Root removal has no callback. Recheck registered roots on the next
-    // notification, without holding the watch lock while reading the tree.
-    fn sync_windows<T: AccessWindow, U: AccessNodeContext>(
+    fn sync_tree<T: AccessWindow, U: AccessNodeContext>(
         &self,
         tree: &AccessTree<T, U>,
         register: Option<AccessKey>,
     ) {
-        let mut keys: Vec<_> = self.windows.borrow().iter().map(|w| w.key).collect();
+        let mut roots = self.snapshot.borrow().roots.clone();
         if let Some(key) = register
-            && !keys.contains(&key)
+            && !roots.contains(&key)
         {
-            keys.push(key);
+            roots.push(key);
         }
-        let next: Vec<_> = keys
-            .into_iter()
-            .filter_map(|key| Window::read(tree, key))
-            .collect();
-        self.windows.send_if_modified(|windows| {
-            if *windows == next {
-                return false;
-            }
-            *windows = next;
-            true
-        });
+        let next = Snapshot::read(tree, roots);
+        if self.snapshot.borrow().as_ref() != &next {
+            self.snapshot.send_replace(Arc::new(next));
+        }
     }
 
     fn start(&self, toolkit: String) -> Result<(), ()> {
         let (stop, stopped) = oneshot::channel();
-        let updates = self.windows.subscribe();
+        let updates = self.snapshot.subscribe();
         thread::Builder::new()
             .name("issho-atspi".into())
             .spawn(move || {
@@ -142,48 +212,47 @@ impl<T: AccessWindow, U: AccessNodeContext> AccessPlatform<T, U> for LinuxPlatfo
 
     fn register_window(&self, window: T, tree: &AccessTree<T, U>) -> Result<(), ()> {
         let key = tree.get_window_root(&window).ok_or(())?;
-        if self.windows.is_closed() {
+        if self.snapshot.is_closed() {
             self.start(bus_text(tree.framework_name()))?;
         }
-        self.sync_windows(tree, Some(key));
+        self.sync_tree(tree, Some(key));
         Ok(())
     }
 
     fn children_changed(&self, _: AccessKey, tree: &AccessTree<T, U>) -> Result<(), ()> {
-        self.sync_windows(tree, None);
+        self.sync_tree(tree, None);
         Ok(())
     }
 
     fn focus_changed(&self, _: AccessKey, tree: &AccessTree<T, U>) -> Result<(), ()> {
-        self.sync_windows(tree, None);
+        self.sync_tree(tree, None);
         Ok(())
     }
 
     fn wants_name_changes(&self) -> bool {
-        !self.windows.borrow().is_empty()
+        !self.snapshot.borrow().roots.is_empty()
     }
 
     fn property_changed(
         &self,
         _: AccessKey,
-        property: AccessProperty,
+        _: AccessProperty,
         _: AccessPropertyValue<'_>,
         _: AccessPropertyValue<'_>,
         tree: &AccessTree<T, U>,
     ) -> Result<(), ()> {
-        if property == AccessProperty::Name {
-            self.sync_windows(tree, None);
-        }
+        // A replacement can also change a node's role or presentation.
+        self.sync_tree(tree, None);
         Ok(())
     }
 }
 
-async fn run(toolkit: &str, mut updates: watch::Receiver<Vec<Window>>) {
+async fn run(toolkit: &str, mut updates: watch::Receiver<Arc<Snapshot>>) {
     let mut retry = RETRY_MIN;
     loop {
         // Do not keep trying to launch a missing bus for a tree with no windows.
         if updates
-            .wait_for(|windows| windows.iter().any(|w| !w.hidden))
+            .wait_for(|snapshot| !snapshot.nodes.is_empty())
             .await
             .is_err()
         {
@@ -232,7 +301,7 @@ async fn connect() -> zbus::Result<Connection> {
         .await
 }
 
-async fn serve(toolkit: &str, updates: &mut watch::Receiver<Vec<Window>>) -> zbus::Result<()> {
+async fn serve(toolkit: &str, updates: &mut watch::Receiver<Arc<Snapshot>>) -> zbus::Result<()> {
     let connection = timed(connect()).await?;
     // Subscribe before Embed so a registry restart during registration cannot
     // strand the application on a live bus with a stale desktop parent.
@@ -254,28 +323,22 @@ async fn serve(toolkit: &str, updates: &mut watch::Receiver<Vec<Window>>) -> zbu
             },
         )
         .await?;
-    server
-        .at(
-            ROOT,
-            Accessible {
-                name,
-                description: String::new(),
-                enabled: true,
-                role: Role::Application,
-                app: app.clone(),
-                parent: ObjectRefOwned::default(),
-                index: -1,
-                children: Vec::new(),
-            },
-        )
-        .await?;
-    let root = server.interface::<_, Accessible>(ROOT).await?;
+    let mut application = Accessible {
+        name,
+        description: String::new(),
+        enabled: true,
+        role: Role::Application,
+        app: app.clone(),
+        parent: ObjectRefOwned::default(),
+        index: -1,
+        children: Vec::new(),
+    };
     // Always release the watch read lock before awaiting any I/O.
-    let windows = updates.borrow_and_update().clone();
-    if !windows.iter().any(|window| !window.hidden) {
+    let snapshot = updates.borrow_and_update().clone();
+    if snapshot.nodes.is_empty() {
         return Ok(());
     }
-    timed(publish_windows(&connection, &app, windows)).await?;
+    timed(publish_tree(&connection, &application, snapshot)).await?;
 
     // During Embed the registry can call back into Application.Id.
     let reply =
@@ -286,17 +349,12 @@ async fn serve(toolkit: &str, updates: &mut watch::Receiver<Vec<Window>>) -> zbu
         .sender()
         .ok_or(zbus::Error::MissingField)?
         .to_owned();
-    let parent: ObjectRefOwned = reply.body().deserialize()?;
-    let index = timed(application_index(&connection, &parent, &app))
+    application.parent = reply.body().deserialize()?;
+    application.index = timed(application_index(&connection, &application.parent, &app))
         .await
         .unwrap_or(-1);
-    {
-        let mut root = root.get_mut().await;
-        root.parent = parent;
-        root.index = index;
-    }
-    timed(root.get().await.parent_changed(root.signal_emitter())).await?;
-    timed(Cache::refresh(server)).await?;
+    let snapshot = updates.borrow_and_update().clone();
+    timed(publish_tree(&connection, &application, snapshot)).await?;
 
     loop {
         tokio::select! {
@@ -310,8 +368,8 @@ async fn serve(toolkit: &str, updates: &mut watch::Receiver<Vec<Window>>) -> zbu
             }
             changed = updates.changed() => {
                 if changed.is_err() { return Ok(()); }
-                let windows = updates.borrow_and_update().clone();
-                timed(publish_windows(&connection, &app, windows)).await?;
+                let snapshot = updates.borrow_and_update().clone();
+                timed(publish_tree(&connection, &application, snapshot)).await?;
             }
         }
     }
@@ -338,70 +396,38 @@ async fn application_index(
         .map_or(-1, |index| index as i32))
 }
 
-async fn publish_windows(
+async fn publish_tree(
     connection: &Connection,
-    app: &ObjectRefOwned,
-    windows: Vec<Window>,
+    application: &Accessible,
+    snapshot: Arc<Snapshot>,
 ) -> zbus::Result<()> {
-    let server = connection.object_server();
-    let root = server.interface::<_, Accessible>(ROOT).await?;
     let bus_name = connection.unique_name().ok_or(zbus::Error::MissingField)?;
-    let previous = root.get().await.get_children();
-    let mut children = Vec::with_capacity(windows.len());
-    for (index, window) in windows.into_iter().filter(|w| !w.hidden).enumerate() {
+    let mut objects = Vec::with_capacity(snapshot.nodes.len() + 1);
+    objects.push((application.app.clone(), application.clone()));
+    for node in &snapshot.nodes {
+        // Object paths follow retained identities, even across parent changes.
         let path = ObjectPath::try_from(format!(
             "/org/a11y/atspi/accessible/{}",
-            window.key.data().as_ffi()
+            node.key.data().as_ffi()
         ))?;
-        let child = ObjectRef::new_owned(bus_name.clone(), path.clone());
-        if !previous.contains(&child) {
-            server
-                .at(
-                    path,
-                    Accessible {
-                        name: window.name,
-                        description: window.description,
-                        enabled: window.enabled,
-                        role: Role::Frame,
-                        app: app.clone(),
-                        parent: app.clone(),
-                        index: index as i32,
-                        children: Vec::new(),
-                    },
-                )
-                .await?;
-        } else {
-            // A remove and re-registration can share one watch update.
-            let frame = server.interface::<_, Accessible>(path).await?;
-            let emitter = frame.signal_emitter();
-            let mut frame = frame.get_mut().await;
-            frame.index = index as i32;
-            frame.enabled = window.enabled;
-            if frame.name != window.name {
-                frame.name = window.name;
-                frame.name_changed(emitter).await?;
-            }
-            if frame.description != window.description {
-                frame.description = window.description;
-                frame.description_changed(emitter).await?;
-            }
-        }
-        children.push(child);
+        let object = ObjectRef::new_owned(bus_name.clone(), path);
+        // The application occupies slot zero, followed by the snapshot nodes.
+        let (parent, accessible) = &mut objects[node.parent.map_or(0, |index| index + 1)];
+        let index = accessible.children.len() as i32;
+        accessible.children.push(object.clone());
+        let child = Accessible {
+            name: node.name.clone(),
+            description: node.description.clone(),
+            enabled: node.enabled,
+            role: node.role,
+            app: application.app.clone(),
+            parent: parent.clone(),
+            index,
+            children: Vec::new(),
+        };
+        objects.push((object, child));
     }
-    root.get_mut().await.children = children.clone();
-    if previous.len() != children.len() {
-        root.get()
-            .await
-            .child_count_changed(root.signal_emitter())
-            .await?;
-    }
-    for removed in previous.iter().filter(|child| !children.contains(child)) {
-        server
-            .remove::<Accessible, _>(removed.path().clone())
-            .await?;
-    }
-
-    Cache::refresh(server).await
+    Cache::publish(connection.object_server(), objects).await
 }
 
 #[cfg(test)]
@@ -419,9 +445,9 @@ mod tests {
         unsafe { WindowHandle::borrow_raw(XlibWindowHandle::new(id.into()).into()) }
     }
 
-    fn test_tree() -> (Tree, watch::Receiver<Vec<Window>>) {
+    fn test_tree() -> (Tree, watch::Receiver<Arc<Snapshot>>) {
         let platform = LinuxPlatform::new();
-        let updates = platform.windows.subscribe();
+        let updates = platform.snapshot.subscribe();
         let tree = Tree::new();
         tree.set_platform(Box::new(platform)).unwrap();
         (tree, updates)
@@ -436,14 +462,14 @@ mod tests {
         tree.register_window(test_window(1));
         tree.set_root_window(first, test_window(2));
         tree.register_window(test_window(2));
-        assert_eq!(updates.borrow().len(), 1);
-        assert_eq!(updates.borrow()[0].key, first);
+        assert_eq!(updates.borrow().roots.len(), 1);
+        assert_eq!(updates.borrow().roots[0], first);
 
         tree.detach_node(first);
         tree.set_root_window(second, test_window(2));
         tree.register_window(test_window(2));
-        assert_eq!(updates.borrow().len(), 1);
-        assert_eq!(updates.borrow()[0].key, second);
+        assert_eq!(updates.borrow().roots.len(), 1);
+        assert_eq!(updates.borrow().roots[0], second);
         tree.set_platform(Box::new(crate::platforms::BlankPlatform::new()))
             .unwrap();
         assert!(updates.has_changed().is_err());
@@ -460,14 +486,74 @@ mod tests {
             root
         });
         tree.append_child(parent, a);
-        assert_eq!(updates.borrow().len(), 3);
+        assert_eq!(updates.borrow().roots.len(), 3);
         tree.set_children(parent, &[b, c]);
-        assert_eq!(updates.borrow().len(), 1);
+        assert_eq!(updates.borrow().roots.len(), 1);
         tree.remove_node(d);
         // Root removal alone does not notify the platform.
-        assert_eq!(updates.borrow().len(), 1);
+        assert_eq!(updates.borrow().roots.len(), 1);
         tree.insert_node(AccessNode::new(), Some(parent));
-        assert!(updates.borrow().is_empty());
+        assert!(updates.borrow().roots.is_empty());
+    }
+
+    #[test]
+    fn collapsed_combo_box_hides_options_until_expanded() {
+        use crate::ExpandCollapseState::ExpandCollapseState::{Collapsed, Expanded};
+
+        let (tree, updates) = test_tree();
+        let root = tree.insert_node(AccessNode::new(), None);
+        let mut combo = AccessNode::new();
+        combo.set_role(crate::Role::ComboBox);
+        combo.set_selection_data(Some(crate::SelectionData::SelectionGroup(
+            Default::default(),
+        )));
+        combo.set_expanded(Collapsed);
+        let combo = tree.insert_node(combo, Some(root));
+        let mut option = AccessNode::new();
+        option.set_role(crate::Role::Option);
+        let option = tree.insert_node(option, Some(combo));
+
+        tree.set_root_window(root, test_window(1));
+        tree.register_window(test_window(1));
+        assert_eq!(updates.borrow().nodes.len(), 2);
+        tree.set_expanded(combo, Expanded);
+        assert_eq!(updates.borrow().nodes[2].key, option);
+        assert_eq!(updates.borrow().nodes[2].parent, Some(1));
+        tree.set_expanded(combo, Collapsed);
+        assert_eq!(updates.borrow().nodes.len(), 2);
+    }
+
+    #[test]
+    fn presentation_changes_keep_interactive_descendants_reachable() {
+        let (tree, updates) = test_tree();
+        let root = tree.insert_node(AccessNode::new(), None);
+        let mut group = AccessNode::new();
+        group.set_role(crate::Role::Group);
+        group.set_label("Save");
+        let control = tree.insert_node(group, Some(root));
+        let mut label = AccessNode::new();
+        label.set_role(crate::Role::Label);
+        tree.insert_node(label, Some(control));
+        tree.set_root_window(root, test_window(1));
+        tree.register_window(test_window(1));
+        assert_eq!(updates.borrow().nodes.len(), 3);
+
+        // Checked is the only event emitted for this same-name replacement.
+        let mut checkbox = AccessNode::new();
+        checkbox.set_role(crate::Role::CheckBox);
+        checkbox.set_checked(true);
+        checkbox.set_label("Save");
+        tree.update_node(control, checkbox);
+        assert_eq!(updates.borrow().nodes.len(), 2);
+        assert_eq!(updates.borrow().nodes[1].role, Role::CheckBox);
+
+        let mut link = AccessNode::new();
+        link.set_role(crate::Role::Link);
+        let link = tree.insert_node(link, Some(control));
+        assert_eq!(updates.borrow().nodes.len(), 4);
+        assert_eq!(updates.borrow().nodes[3].key, link);
+        tree.set_hidden(link, true);
+        assert_eq!(updates.borrow().nodes.len(), 2);
     }
 
     #[test]
@@ -486,23 +572,24 @@ mod tests {
         tree.set_root_window(root, window);
         tree.register_window(window);
         {
-            let windows = updates.borrow_and_update();
-            assert_eq!(windows.len(), 1);
-            assert_eq!(windows[0].key, root);
-            assert_eq!(windows[0].name, "Counter");
-            assert_eq!(windows[0].description, "Counts clicks");
-            assert!(!windows[0].enabled);
+            let snapshot = updates.borrow_and_update();
+            assert_eq!(snapshot.nodes.len(), 1);
+            assert_eq!(snapshot.nodes[0].key, root);
+            assert_eq!(snapshot.nodes[0].name, "Counter");
+            assert_eq!(snapshot.nodes[0].description, "Counts clicks");
+            assert!(!snapshot.nodes[0].enabled);
         }
         tree.register_window(window);
         let child = tree.insert_node(AccessNode::new(), Some(root));
+        assert_eq!(updates.borrow_and_update().nodes[1].key, child);
         tree.remove_node(child);
-        assert!(!updates.has_changed().unwrap());
+        assert_eq!(updates.borrow_and_update().nodes.len(), 1);
         tree.set_hidden(root, true);
-        assert!(updates.borrow_and_update()[0].hidden);
+        assert!(updates.borrow_and_update().nodes.is_empty());
         tree.set_hidden(root, false);
-        assert!(!updates.borrow_and_update()[0].hidden);
+        assert!(!updates.borrow_and_update().nodes.is_empty());
         tree.set_label(root, "New\0 title");
-        assert_eq!(updates.borrow_and_update()[0].name, "New title");
+        assert_eq!(updates.borrow_and_update().nodes[0].name, "New title");
 
         // Changes to a separate label node also update the computed name.
         let mut label = AccessNode::new();
@@ -510,9 +597,9 @@ mod tests {
         label.set_text_content("Initial");
         let label = tree.insert_node(label, Some(root));
         tree.set_labelled_by(root, &[label]);
-        assert_eq!(updates.borrow_and_update()[0].name, "Initial");
+        assert_eq!(updates.borrow_and_update().nodes[0].name, "Initial");
         tree.set_text_content(label, "Updated");
-        assert_eq!(updates.borrow_and_update()[0].name, "Updated");
+        assert_eq!(updates.borrow_and_update().nodes[0].name, "Updated");
 
         let mut replacement = AccessNode::new();
         replacement.set_role(crate::Role::Window);
@@ -522,17 +609,17 @@ mod tests {
         assert!(!updates.has_changed().unwrap());
         tree.insert_node(AccessNode::new(), Some(root));
         {
-            let windows = updates.borrow_and_update();
-            assert_eq!(windows[0].name, "Updated");
-            assert_eq!(windows[0].description, "New description");
-            assert!(windows[0].enabled);
+            let snapshot = updates.borrow_and_update();
+            assert_eq!(snapshot.nodes[0].name, "Updated");
+            assert_eq!(snapshot.nodes[0].description, "New description");
+            assert!(snapshot.nodes[0].enabled);
         }
         tree.set_labelled_by(root, &[]);
-        assert_eq!(updates.borrow_and_update()[0].name, "");
+        assert_eq!(updates.borrow_and_update().nodes[0].name, "");
         tree.set_hidden(root, true);
-        assert!(updates.borrow_and_update()[0].hidden);
+        assert!(updates.borrow_and_update().nodes.is_empty());
         tree.remove_node(root);
-        assert!(updates.borrow().iter().all(|window| window.hidden));
+        assert!(updates.borrow().nodes.is_empty());
         drop(tree);
         assert!(updates.has_changed().is_err());
     }

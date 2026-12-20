@@ -1,4 +1,4 @@
-//! AT-SPI interfaces for the application, its windows and the discovery cache.
+//! AT-SPI interfaces for the application, its accessible tree and the discovery cache.
 
 use alloc::{
     boxed::Box,
@@ -6,15 +6,15 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::mem;
-use std::{collections::HashMap, env};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+};
 
 use atspi_common::{
     CacheItem, Interface, InterfaceSet, ObjectRefOwned, RelationType, Role, State, StateSet,
 };
 use zbus::{ObjectServer, object_server::SignalEmitter};
-
-use super::ROOT;
 
 #[derive(Default)]
 pub(super) struct Cache {
@@ -24,35 +24,63 @@ pub(super) struct Cache {
 impl Cache {
     pub(super) const PATH: &str = "/org/a11y/atspi/cache";
 
-    pub(super) async fn refresh(server: &ObjectServer) -> zbus::Result<()> {
-        let root = server.interface::<_, Accessible>(ROOT).await?;
-        let (mut items, children) = {
-            let root = root.get().await;
-            let mut items = Vec::with_capacity(root.children.len() + 1);
-            items.push(root.cache_item(root.app.clone()));
-            (items, root.get_children())
-        };
-        for child in children {
-            let window = server
-                .interface::<_, Accessible>(child.path_as_str())
-                .await?;
-            items.push(window.get().await.cache_item(child));
-        }
-
-        // Publish the complete tree before notifying clients. Release the
-        // interface lock so clients can call GetItems while signals are sent.
+    pub(super) async fn publish(
+        server: &ObjectServer,
+        objects: Vec<(ObjectRefOwned, Accessible)>,
+    ) -> zbus::Result<()> {
         let cache = server.interface::<_, Cache>(Self::PATH).await?;
-        let items: Arc<[CacheItem]> = items.into();
-        let previous = mem::replace(&mut cache.get_mut().await.items, items.clone());
-        for old in previous.iter() {
-            if !items.iter().any(|item| item.object == old.object) {
-                cache.remove_accessible(&old.object).await?;
+        let previous = cache.get().await.items.clone();
+        let old: HashMap<_, _> = previous.iter().map(|item| (&item.object, item)).collect();
+        let items: Arc<[_]> = objects
+            .iter()
+            .map(|(object, node)| node.cache_item(object.clone()))
+            .collect();
+        let current: HashSet<_> = items.iter().map(|item| &item.object).collect();
+
+        // Install descendants before their parents expose them. Compare paths
+        // across the whole tree so moving a widget preserves its identity.
+        let mut changed = Vec::new();
+        for ((object, node), item) in objects.into_iter().zip(items.iter()).rev() {
+            if let Some(&prior) = old.get(&object) {
+                // A reorder can change the child list without changing its length.
+                if prior != item || item.children != 0 {
+                    changed.push((object, node));
+                }
+            } else {
+                server.at(object.path(), node).await?;
             }
         }
+        for (object, node) in changed {
+            let interface = server.interface::<_, Accessible>(object.path()).await?;
+            *interface.get_mut().await = node;
+        }
+        let removed: Vec<_> = previous
+            .iter()
+            .rev()
+            .filter(|item| !current.contains(&item.object))
+            .collect();
+        for item in &removed {
+            server.remove::<Accessible, _>(item.object.path()).await?;
+        }
+
+        // Clients can query GetItems as soon as they see the first signal.
+        cache.get_mut().await.items = items.clone();
+        let mut compacted = HashSet::new();
+        for item in removed {
+            cache.remove_accessible(&item.object).await?;
+            compacted.insert(&item.parent);
+        }
         for item in items.iter() {
-            // A surviving window can change index when a sibling closes.
-            if !previous.contains(item) {
+            // libatspi compacts sibling slots on removal. Repopulate even
+            // unchanged slots when a child is replaced at the same index.
+            let prior = old.get(&item.object).copied();
+            if prior != Some(item) || compacted.contains(&item.parent) {
                 cache.add_accessible(item).await?;
+            }
+            if let Some(prior) = prior
+                && prior != item
+            {
+                Accessible::notify_changes(server, prior, item).await?;
             }
         }
         Ok(())
@@ -129,6 +157,7 @@ fn ui_locale() -> String {
         .unwrap_or_else(|| "C".into())
 }
 
+#[derive(Clone)]
 pub(super) struct Accessible {
     pub(super) name: String,
     pub(super) description: String,
@@ -141,6 +170,30 @@ pub(super) struct Accessible {
 }
 
 impl Accessible {
+    // Notify retained proxies only after the whole tree is queryable.
+    async fn notify_changes(
+        server: &ObjectServer,
+        old: &CacheItem,
+        new: &CacheItem,
+    ) -> zbus::Result<()> {
+        let interface = server.interface::<_, Self>(new.object.path()).await?;
+        let node = interface.get().await;
+        let emitter = interface.signal_emitter();
+        if old.parent != new.parent {
+            node.parent_changed(emitter).await?;
+        }
+        if old.children != new.children {
+            node.child_count_changed(emitter).await?;
+        }
+        if old.short_name != new.short_name {
+            node.name_changed(emitter).await?;
+        }
+        if old.name != new.name {
+            node.description_changed(emitter).await?;
+        }
+        Ok(())
+    }
+
     fn cache_item(&self, object: ObjectRefOwned) -> CacheItem {
         CacheItem {
             object,
@@ -255,6 +308,7 @@ impl Accessible {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ROOT;
     use super::*;
 
     #[test]

@@ -105,76 +105,124 @@ async fn embed(conn: &Connection, mut calls: MessageStream, id: i32) -> TestResu
     Ok(app)
 }
 
-async fn check_windows(
+async fn wait_for_cache(
     conn: &Connection,
     app: &ObjectRefOwned,
-    expected: &[(&str, bool)],
-) -> TestResult<Vec<ObjectRefOwned>> {
+    count: usize,
+) -> TestResult<Vec<CacheItem>> {
     let name = app.name_as_str().unwrap();
     let cache = Proxy::new(conn, name, "/org/a11y/atspi/cache", "org.a11y.atspi.Cache").await?;
-    // Wait for the worker's complete post-Embed snapshot, or a later removal.
-    let items = loop {
+    // Wait for the worker's complete post-Embed snapshot, or a later update.
+    loop {
         let items: Vec<CacheItem> = cache.call("GetItems", &()).await?;
-        if items.len() == expected.len() + 1 && !items[0].parent.is_null() {
-            break items;
+        if items.len() == count && !items[0].parent.is_null() {
+            return Ok(items);
         }
         sleep(Duration::from_millis(10)).await;
-    };
-    let desktop = conn.unique_name().unwrap().as_str();
-    assert_eq!(items[0].parent.name_as_str(), Some(desktop));
-    assert_eq!(&items[0].object, app);
-    assert_eq!(items[0].role, Role::Application);
-    assert_eq!(items[0].index, 0);
-    assert_eq!(items[0].children as usize, expected.len());
-    let root = Proxy::new(conn, name, ROOT, ACCESSIBLE).await?;
-    let children: Vec<ObjectRefOwned> = root.call("GetChildren", &()).await?;
+    }
+}
+
+async fn check_children(
+    conn: &Connection,
+    parent: &ObjectRefOwned,
+    items: &[CacheItem],
+    expected: &[(&str, Role)],
+) -> TestResult<Vec<ObjectRefOwned>> {
+    let cached = |object: &ObjectRefOwned| items.iter().find(|i| &i.object == object).unwrap();
+    let app = &items[0].object;
+    let name = app.name_as_str().unwrap();
+    let node = Proxy::new(conn, name, parent.path(), ACCESSIBLE).await?;
+    let children: Vec<ObjectRefOwned> = node.call("GetChildren", &()).await?;
     assert_eq!(children.len(), expected.len());
-    for (i, &(label, enabled)) in expected.iter().enumerate() {
-        let item = &items[i + 1];
-        assert_eq!(item.object, children[i]);
+    assert_eq!(
+        node.get_property::<i32>("ChildCount").await?,
+        expected.len() as i32
+    );
+    assert_eq!(cached(parent).children, expected.len() as i32);
+    for index in [-1, expected.len() as i32] {
+        let missing = node.call_method("GetChildAtIndex", &index).await?;
+        assert!(reference(&missing)?.is_null());
+    }
+    for (i, &(label, role)) in expected.iter().enumerate() {
+        let item = cached(&children[i]);
         assert_eq!(item.index, i as i32);
-        assert_eq!(item.role, Role::Frame);
+        assert_eq!(item.role, role);
         assert_eq!(item.short_name, label);
         assert_eq!(&item.app, app);
-        assert_eq!(&item.parent, app);
-        let child = root.call_method("GetChildAtIndex", &(i as i32,)).await?;
+        assert_eq!(&item.parent, parent);
+        let child = node.call_method("GetChildAtIndex", &(i as i32,)).await?;
         assert_eq!(reference(&child)?, item.object);
-        let frame = Proxy::new(conn, name, item.object.path(), ACCESSIBLE).await?;
-        assert_eq!(frame.get_property::<String>("Name").await?, label);
-        assert_eq!(&frame.get_property::<ObjectRefOwned>("Parent").await?, app);
+        let child = Proxy::new(conn, name, item.object.path(), ACCESSIBLE).await?;
+        assert_eq!(child.get_property::<String>("Name").await?, label);
+        assert_eq!(child.call::<_, _, Role>("GetRole", &()).await?, role);
         assert_eq!(
-            frame.call::<_, _, i32>("GetIndexInParent", &()).await?,
+            &child.get_property::<ObjectRefOwned>("Parent").await?,
+            parent
+        );
+        assert_eq!(
+            child.call::<_, _, i32>("GetIndexInParent", &()).await?,
             i as i32
         );
-        let application = frame.call_method("GetApplication", &()).await?;
+        let application = child.call_method("GetApplication", &()).await?;
         assert_eq!(&reference(&application)?, app);
-        let states: StateSet = frame.call("GetState", &()).await?;
+        let states: StateSet = child.call("GetState", &()).await?;
         assert_eq!(states, item.states);
-        assert_eq!(states.contains(State::Enabled), enabled);
         assert!(states.contains(State::Showing | State::Visible));
     }
     Ok(children)
 }
 
+async fn check_windows(
+    conn: &Connection,
+    app: &ObjectRefOwned,
+    expected: &[(&str, bool)],
+) -> TestResult<Vec<ObjectRefOwned>> {
+    let items = wait_for_cache(conn, app, expected.len() + 1).await?;
+    let desktop = conn.unique_name().unwrap().as_str();
+    assert_eq!(items[0].parent.name_as_str(), Some(desktop));
+    assert_eq!(&items[0].object, app);
+    assert_eq!(items[0].role, Role::Application);
+    assert_eq!(items[0].index, 0);
+    let frames: Vec<_> = expected
+        .iter()
+        .map(|&(name, _)| (name, Role::Frame))
+        .collect();
+    let children = check_children(conn, app, &items, &frames).await?;
+    for (i, &(_, enabled)) in expected.iter().enumerate() {
+        assert_eq!(items[i + 1].object, children[i]);
+        assert_eq!(items[i + 1].states.contains(State::Enabled), enabled);
+    }
+    Ok(children)
+}
+
+fn run_on_private_bus() -> TestResult {
+    isolated(
+        Command::new("dbus-run-session")
+            .env_remove("AT_SPI_BUS_ADDRESS")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .arg("--")
+            .arg(env::current_exe()?),
+    )
+}
+
+async fn start_bus() -> zbus::Result<Connection> {
+    Builder::session()?
+        .serve_at("/org/a11y/bus", Bus)?
+        .name("org.a11y.Bus")?
+        .build()
+        .await
+}
+
 #[test]
 fn registry_tracks_windows() -> TestResult {
     if env::var_os(CHILD).is_none() {
-        return isolated(
-            Command::new("dbus-run-session")
-                .env_remove("AT_SPI_BUS_ADDRESS")
-                .env_remove("DBUS_SESSION_BUS_ADDRESS")
-                .arg("--")
-                .arg(env::current_exe()?),
-        );
+        return run_on_private_bus();
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let bus = Builder::session()?
-        .serve_at("/org/a11y/bus", Bus)?
-        .name("org.a11y.Bus")?;
-    let _bus = runtime.block_on(bus.build())?;
+    let _bus = runtime.block_on(start_bus())?;
     let (conn, calls) = runtime.block_on(registry())?;
 
     // No runtime is entered when the UI thread registers windows.
@@ -222,6 +270,82 @@ fn registry_tracks_windows() -> TestResult {
         Ok(())
     };
     runtime.block_on(async { timeout(Duration::from_secs(10), verify).await? })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn navigate_widgets() -> TestResult {
+    if env::var_os(CHILD).is_none() {
+        return run_on_private_bus();
+    }
+
+    let _bus = start_bus().await?;
+    let (conn, calls) = registry().await?;
+    let tree = Tree::new();
+    tree.set_native_platform();
+    let window = add_window(&tree, 1, "Editor", true);
+    timeout(Duration::from_secs(10), async {
+        let app = embed(&conn, calls, 42).await?;
+        let frames = check_windows(&conn, &app, &[("Editor", true)]).await?;
+        let frame = &frames[0];
+
+        let add = |parent, role, label: &str| {
+            let mut node = AccessNode::new();
+            node.set_role(role);
+            node.set_label(label);
+            tree.insert_node(node, Some(parent))
+        };
+        let toolbar = add(window, issho::Role::ToolBar, "Tools");
+        let save = add(toolbar, issho::Role::Button, "");
+        add(save, issho::Role::Label, "Save");
+        let mut hidden = AccessNode::new();
+        hidden.set_hidden(true);
+        let hidden = tree.insert_node(hidden, Some(toolbar));
+        add(hidden, issho::Role::Button, "Delete");
+        let pin = add(toolbar, issho::Role::CheckBox, "Pin");
+
+        let items = wait_for_cache(&conn, &app, 5).await?;
+        let tools = check_children(&conn, frame, &items, &[("Tools", Role::ToolBar)]).await?;
+        let controls = [("Save", Role::Button), ("Pin", Role::CheckBox)];
+        let children = check_children(&conn, &tools[0], &items, &controls).await?;
+        // The passive label names the button without becoming a navigation stop.
+        check_children(&conn, &children[0], &items, &[]).await?;
+
+        let name = app.name_as_str().unwrap();
+        let button = Proxy::new(&conn, name, children[0].path(), ACCESSIBLE).await?;
+        assert_eq!(
+            button.get_property::<ObjectRefOwned>("Parent").await?,
+            tools[0]
+        );
+
+        // Removing the toolbar moves both controls into the window in reverse order.
+        tree.set_children(window, &[pin, save]);
+        let items = wait_for_cache(&conn, &app, 4).await?;
+        let moved = check_children(&conn, frame, &items, &[controls[1], controls[0]]).await?;
+        assert_eq!(moved[0], children[1]);
+        assert_eq!(moved[1], children[0]);
+        while &button.get_property::<ObjectRefOwned>("Parent").await? != frame {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // A reorder leaves the parent, child count and object paths unchanged.
+        tree.set_children(window, &[save, pin]);
+        let items = loop {
+            let items = wait_for_cache(&conn, &app, 4).await?;
+            if items
+                .iter()
+                .any(|i| i.object == children[0] && i.index == 0)
+            {
+                break items;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            check_children(&conn, frame, &items, &controls).await?,
+            children
+        );
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test(flavor = "current_thread")]
